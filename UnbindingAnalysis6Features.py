@@ -28,28 +28,7 @@ import random
 from scipy.stats import randint, uniform
 from typing import List, Dict
 
-patterns = ['twist_G10C11_mean',
-    'twist_G10C11_std', 'twist_G10C11_max', 'twist_G10C11_min',
-    'roll_G10C11_mean', 'roll_G10C11_std', 'roll_G10C11_max',
-    'roll_G10C11_min', 'slide_G10C11_mean', 'slide_G10C11_std',
-    'slide_G10C11_max', 'slide_G10C11_min', 'shift_G10C11_mean',
-    'shift_G10C11_std', 'shift_G10C11_max', 'shift_G10C11_min',
-    'twist_G10C11_missing_indicator_mean',
-    'twist_G10C11_missing_indicator_std',
-    'twist_G10C11_missing_indicator_max',
-    'twist_G10C11_missing_indicator_min',
-    'roll_G10C11_missing_indicator_mean',
-    'roll_G10C11_missing_indicator_std',
-    'roll_G10C11_missing_indicator_max',
-    'roll_G10C11_missing_indicator_min',
-    'slide_G10C11_missing_indicator_mean',
-    'slide_G10C11_missing_indicator_std',
-    'slide_G10C11_missing_indicator_max',
-    'slide_G10C11_missing_indicator_min',
-    'shift_G10C11_missing_indicator_mean',
-    'shift_G10C11_missing_indicator_std',
-    'shift_G10C11_missing_indicator_max',
-    'shift_G10C11_missing_indicator_min']
+
 # Define base pairs (1-20, 2-19, ..., 10-11)
 # BasePairs = [(i, 21-i) for i in range(1, 11)]
 # BasePairs_NewFormat = [f"{i}-{21-i}" for i in range(1, 11)]
@@ -1170,18 +1149,6 @@ def train_RFRegressorModel(df, unzip_times, ModelPath, ModelName, trainSize, tes
     # When data regarding G10C11 (last pair) is NAN then trainig the function below does not work
     X_train, y_train,_ = prepare_sequence_data_for_rfr(df, unzip_times, trainRuns)
     
-    cols_to_drop = [
-        col for col in X_train.columns
-        if any(pat in col for pat in patterns)
-    ]
-
-    # Drop them
-    if cols_to_drop:
-        #print("Dropping columns:", cols_to_drop)
-        X_train = X_train.drop(columns=cols_to_drop)
-    else:
-        print("No matching columns found.")
-
    
     printingColumns=X_train.loc[:, X_train.columns.str.contains('G10C11',case=False)]
     print(f'X_train columns:\n {printingColumns.columns}')
@@ -1189,11 +1156,6 @@ def train_RFRegressorModel(df, unzip_times, ModelPath, ModelName, trainSize, tes
     best_params=0
     
     X_test, y_test,_= prepare_sequence_data_for_rfr(df, unzip_times, testRuns)
-    if cols_to_drop:
-        #print("Dropping columns:", cols_to_drop)
-        X_test = X_test.drop(columns=cols_to_drop)
-    else:
-        print("No matching columns found.")
        
     TestingColumns=X_train.loc[:, X_train.columns.str.contains('G10C11',case=False)]
     print(f'X_test coumns:\n {TestingColumns.columns}')
@@ -2075,17 +2037,6 @@ def predict_total_separation(
         X = X.loc[common]
         y = total_sep.loc[common]
         '''
-        cols_to_drop = [
-            col for col in X.columns
-            if any(pat in col for pat in patterns)
-        ]
-    
-        # Drop them
-        if cols_to_drop:
-            #print("Dropping columns:", cols_to_drop)
-            X = X.drop(columns=cols_to_drop)
-        else:
-            print("No matching columns found.")
 
         y_pred = LoadedModel.predict(X)
     
@@ -3083,17 +3034,7 @@ def evaluate_model_on_new_data(Name, FigPath,
     #print(f'X_new cols: {X.columns}')
     # 2. Predict on the Aggregated Data (Unchanged)
     print("Predicting...")
-    cols_to_drop = [
-        col for col in X.columns
-        if any(pat in col for pat in patterns)
-    ]
 
-    # Drop them
-    if cols_to_drop:
-        #print("Dropping columns:", cols_to_drop)
-        X = X.drop(columns=cols_to_drop)
-    else:
-        print("No matching columns found.")
         
     y_pred= model.predict(X)
     
