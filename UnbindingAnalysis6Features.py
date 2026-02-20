@@ -252,6 +252,7 @@ def load_allFeatures_data(AllPAths, FeaturesList):
                 print(diff(dfs_lengths[0], dfs_lengths[i]))
             
     #.................. 
+
     return MergedData, seperation_frames
 
 def load_allFeatures_data_ExceptNAN(AllPAths, FeaturesList):
@@ -846,7 +847,7 @@ def prepare_sequence_data_for_rfr(
    feature_df_raw: pd.DataFrame, 
     unzip_times: pd.Series, 
     PickedRuns,
-    timeframe_fraction: float = 0.8, # Renamed parameter for clarity
+    timeframe_fraction: float = 0.8, # what fraction of time frame I want to use for training/analysis
     random_state: int = 42
 ):
     print(f"Preparing data using {timeframe_fraction*100:.0f}% cutoff frames and aggregation...")
@@ -1154,7 +1155,7 @@ def perform_cross_validation_and_tuning(
     print(f"Model + info saved → {model_path}")
     return grid_search.best_estimator_, best_params
 
-def train_RFRegressorModel(df, unzip_times, ModelPath,ModelName, trainSize, testSize, random_state= 42):
+def train_RFRegressorModel(df, unzip_times, ModelPath, ModelName, trainSize, testSize, random_state= 42):
     allRuns= df['run_id'].unique()
     if trainSize+testSize !=1:
         raise ValueError("Train and Test sizes are Wrong!!!!")
@@ -1166,6 +1167,7 @@ def train_RFRegressorModel(df, unzip_times, ModelPath,ModelName, trainSize, test
         random_state=random_state
     )
 
+    # When data regarding G10C11 (last pair) is NAN then trainig the function below does not work
     X_train, y_train,_ = prepare_sequence_data_for_rfr(df, unzip_times, trainRuns)
     
     cols_to_drop = [
@@ -2057,7 +2059,7 @@ def predict_total_separation(
        
     # ---------- Scan early percentages ----------
     performance = []
-    early_grid = np.arange(0.05, 0.25, 0.05)
+    early_grid = np.arange(0.05, 1.0, 0.05)
     for pct in np.concatenate([early_grid,
                                np.arange(early_grid[-1] + extra_step,
                                          1.01, extra_step)]):
@@ -3267,24 +3269,28 @@ def DataImputation(df):
     
     print(f"Starting imputation and indicator creation for dependent features ...")
     # Iterate through all columns in the DataFrame
+    imputeNanData=False
             
     # Check if the column contains any NaNs (the condition for processing)
     for col in df.columns:
         if df[col].isnull().any():
             
-            # 1. CREATE INDICATOR VARIABLE
-            # New column name signals that the original value was missing (e.g., it's Pair 10)
-            indicator_col_name = f'{col}_missing_indicator'
+            if (imputeNanData ==True):
+                # 1. CREATE INDICATOR VARIABLE
+                # New column name signals that the original value was missing (e.g., it's Pair 10)
+                indicator_col_name = f'{col}_missing_indicator'
+                
+                # Create the indicator: 1 if NaN, 0 otherwise
+                df[indicator_col_name] = df[col].isna().astype(int)
+                
+                # 2. IMPUTE
+                # Replace NaNs in the original feature column with 0.
+                # The model learns to interpret this '0' differently when the indicator is '1'.
+                df[col] = df[col].fillna(0)
+                print(f"  -> Processed '{col}': Imputed NaN with 0. Created indicator '{indicator_col_name}'")
             
-            # Create the indicator: 1 if NaN, 0 otherwise
-            df[indicator_col_name] = df[col].isna().astype(int)
-            
-            # 2. IMPUTE
-            # Replace NaNs in the original feature column with 0.
-            # The model learns to interpret this '0' differently when the indicator is '1'.
-            df[col] = df[col].fillna(0)
-            
-            print(f"  -> Processed '{col}': Imputed NaN with 0. Created indicator '{indicator_col_name}'")
+            df.drop(columns=col, inplace=True)
+
             
     return df
 
@@ -3466,32 +3472,60 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
         raise ValueError(f"Wrong length for unbindingTime!")
     print(f'\nMax unbindingTime is {unbindingTime.max()} in Run {unbindingTime.idxmax()}, min unbinding is {unbindingTime.min()} in Run {unbindingTime.idxmin()}\n')
 
-    DataFeatures= pivot_to_wide(RowData, FeaturesList)
+    # Create a dataframe in which each column is eachfeature for each basepair and remove all NAN columns from the last basepair
+    DataWithFeaturesPerBasePair= pivot_to_wide(RowData, FeaturesList)
+    for col in DataWithFeaturesPerBasePair.columns:
+        if DataWithFeaturesPerBasePair[col].isnull().any():
+            DataWithFeaturesPerBasePair.drop(columns=col, inplace=True)
+    printingColumns=DataWithFeaturesPerBasePair.loc[:, DataWithFeaturesPerBasePair.columns.str.contains('G10C11',case=False)]
+    # print(f'printingColumns:\n {printingColumns}')
+    
     NewColFeatures=[f'{i}_{j}' for i in FeaturesList for j in BasePairs_DNA_RNA_Formet]
     AllColms=['Frame', 'run_id']+ NewColFeatures
     Featres_and_runID=['Frame']+ NewColFeatures
-    
-    
+     
     #find_total_separation_frame(NewData, unbindingTime)
     #model_training(NewData, unbindingTime)  
-    printingColumns=DataFeatures.loc[:, DataFeatures.columns.str.contains('G10C11',case=False)]
-    print(f'printingColumns:\n {printingColumns}')
-    NewData=RowData
-    ImputeData=True
+
+    # print(f'DataWithFeaturesPerBasePair:\n {DataWithFeaturesPerBasePair}')
+    #NewData=RowData
+    NewData=DataWithFeaturesPerBasePair
+    ImputeData=False
     if ImputeData==True:
-        NewData= DataImputation(DataFeatures)
-    print(f'NewData:\n {NewData}')
+        NewData= DataImputation(DataWithFeaturesPerBasePair)
+    pd.set_option('display.max_columns', None)
+    
+    # print(f'NewData:\n {NewData}')
+    # print(f'OldData:\n {RowData}')
+    
+    allRuns= RowData['run_id'].unique()
+    # if trainSize+testSize !=1:
+    #     raise ValueError("Train and Test sizes are Wrong!!!!")
+        
+    # trainRuns, testRuns = train_test_split(
+    #     allRuns, 
+    #     train_size=trainSize,
+    #     test_size=testSize, 
+    #     random_state=random_state
+    # )
+
+    # When data regarding G10C11 (last pair) is NAN then trainig the function below does not work, should use DataImputation
+    # X, Y, run_ids= prepare_sequence_data_for_rfr(RowData, unbindingTime, allRuns)
+    # print(f'OldData:\n {X}')
+
     slidingWindow =False
     if slidingWindow==True:
         plot_Mean_SD_all_windows(RowData, SavePlotAdress, Name, feature_name='hbond', n=10)
          
     ModelFileName='RF_CV_6Features.mkl'
-    TrainingModel=True
+    
+    #To tain Data must be iomputed, i.e., Training only works with ImputeData: True
+    TrainingModel=False
     if TrainingModel==True:
         trainSize = 0.8
         testSize = 1-trainSize
         random_state= 42
-        #Training only works with ImputeData: True
+
         BestModel, BestMetrics = train_RFRegressorModel(NewData, unbindingTime, SavePlotAdress,ModelFileName, trainSize, testSize,random_state )
         print('.'*70)
         print(f'BestMetrics:\n {BestMetrics}')
@@ -3508,7 +3542,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     else:
         print(f"File not found: {modelPath}")
         
-    fianl_results=False
+    fianl_results=True
     if fianl_results==True :
         predict_total_separation(NewData, loaded_model, unbindingTime, SavePlotAdress, Name)
         plot_Mean_SD_all_windows(RowData, SavePlotAdress, Name, feature_name='hbond', n=10)
@@ -3569,7 +3603,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
       
     
 if __name__ == "__main__":
-    system=1
+    system=3
     if system==1:
         name='all_PO System'
         fixedDataPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\all_PO'
