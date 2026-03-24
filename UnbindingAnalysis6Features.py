@@ -379,10 +379,8 @@ def train_unbinding_ClassifierPredictor(df, separation_times, model_path, featur
     clf = RandomForestClassifier(random_state=random_state)
     param_grid = {
         'n_estimators': [50, 100, 200],
-        'max_depth': [None, 10, 20, 30],
-        'min_samples_split': [2, 5, 10],
-        'min_samples_leaf': [1, 2, 4],
-        'class_weight': [None, 'balanced']
+        'max_depth': [None, 10, 20],
+        'min_samples_split': [2, 5],
     }
     
     # GroupKFold for CV (split by run_id)
@@ -822,14 +820,13 @@ def get_frame_level_X_Y(df, runs, separation_times, feature_cols, early_fraction
     
     return X_final[feature_cols], y
 
-def prepare_sequence_data_for_rfr(
+def prepare_AggregatedSequence_data_for_rfr(
    feature_df_raw: pd.DataFrame, 
     unzip_times: pd.Series, 
     PickedRuns,
-    timeframe_fraction: float = 0.8, # what fraction of time frame I want to use for training/analysis
-    random_state: int = 42
+    timeframe_fraction: float = 1.0, # what fraction of time frame I want to use for training/analysis
 ):
-    print(f"Preparing data using {timeframe_fraction*100:.0f}% cutoff frames and aggregation...")
+    print(f"\nPreparing data using {timeframe_fraction*100:.0f}% cutoff frames and aggregation...")
     
     # 1. Identify raw feature columns
     feature_cols = [col for col in feature_df_raw.columns if col not in ['run_id', 'Frame']]
@@ -895,7 +892,10 @@ def prepare_sequence_data_for_rfr(
     y= merged_data[merged_data['run_id'].isin(PickedRuns)]['unzip_time_ns']
     run_ids = merged_data['run_id'].values 
     
+
     print(f"Data Split complete. X shape: {X.shape}, y shape: {y.shape}, run_ids shape: {run_ids.shape}")
+    max_frame = early_group['Frame'].max()
+    print(f"Max_frame in X: {max_frame}")
     
     return X, y, run_ids
 
@@ -1086,12 +1086,14 @@ def perform_cross_validation_and_tuning(
 
     # Define the parameter grid to search over
     param_grid = {
-        # Number of trees in the forest (try a few common values)
-        'n_estimators': [50, 100, 200], 
         # Max depth of the tree (prevents overfitting)
-        'max_depth': [None, 10, 20], 
+        'max_depth': [10],#[None, 10, 20], #[None, 8, 10, 20], #
         # Minimum number of samples required to split an internal node
-        'min_samples_split': [2, 5], 
+        'min_samples_split': [2],#[2, 5], #[2, 4, 5, 8], #,
+        # Number of trees in the forest (try a few common values)
+        'n_estimators': [200],#[50, 100, 200], #[50, 100,200, 300, 500], #
+        'min_samples_leaf': [1, 2, 4],
+        'max_features': ['sqrt', 'log2', None]
     }
 
     # Initialize the base model
@@ -1104,29 +1106,50 @@ def perform_cross_validation_and_tuning(
     'MAE': 'neg_mean_absolute_error',
     'MSE': 'neg_mean_squared_error',
     'R2': 'r2'
-}
-    grid_search = GridSearchCV(
-        estimator=rfr, 
-        param_grid=param_grid, 
-        cv=n_folds, 
-        scoring=scoring, 
+    }
+    GridSearch=False
+    if GridSearch:
+        grid_search = GridSearchCV(
+            estimator=rfr, 
+            param_grid=param_grid, 
+            cv=n_folds, 
+            scoring=scoring, 
+            refit='R2',
+            verbose=3, # 3 when I want to print details
+            n_jobs=1  # Use all available cores for faster computation
+        )
+    else:
+        grid_search = RandomizedSearchCV(
+        estimator=rfr,
+        param_distributions=param_grid,
+        n_iter=15,          # you can increase for more search
+        cv=n_folds,
+        scoring=scoring,
         refit='R2',
+        random_state=42,
+        n_jobs=-2,
         verbose=3,
-        n_jobs=-1  # Use all available cores for faster computation
+        return_train_score=True,
+        error_score='raise',
     )
 
     # Run the grid search (this trains n_estimators * max_depth * min_samples_split * n_folds models)
+    print(f'\nn_estimators * max_depth * min_samples_split * n_folds ={len(param_grid['n_estimators'])}x{len(param_grid['max_depth'])}x{len(param_grid['min_samples_split'])}x{n_folds} = {len(param_grid['n_estimators'])*len(param_grid['max_depth'])*len(param_grid['min_samples_split'])*n_folds} fits\n')
+    with joblib.parallel_backend('threading'):
+        grid_search.fit(X_train, y_train)
 
-    grid_search.fit(X_train, y_train)
     results = grid_search.cv_results_
+    best_index = grid_search.best_index_
     best_params = grid_search.best_params_
     best_score = grid_search.best_score_ # Negate to get positive MSE
     
-    print("Best R2:", results['mean_test_R2'][grid_search.best_index_])
-    print("Best MSE:", results['mean_test_MSE'][grid_search.best_index_])
-    print("Best MAE:", results['mean_test_MAE'][grid_search.best_index_])
+    print('.'*70)
+    print("Best parameters:", best_params)
+    print("Best R2:", results['mean_test_R2'][best_index])
+    print("Best MSE:", results['mean_test_MSE'][best_index])
+    print("Best MAE:", results['mean_test_MAE'][best_index])
 
-    print(f"\nTuning Complete. Best parameters found: {best_params}")
+    print(f"\nTuning Complete.\nBest parameters found: {best_params}")
     print(f"Best cross-validated R2 on training data: {best_score:.2f} ")
 
         # Save the averaged model
@@ -1134,46 +1157,18 @@ def perform_cross_validation_and_tuning(
     print(f"Model + info saved → {model_path}")
     return grid_search.best_estimator_, best_params
 
-def train_RFRegressorModel(df, unzip_times, ModelPath, ModelName, trainSize, testSize, random_state= 42):
-    allRuns= df['run_id'].unique()
-    if trainSize+testSize !=1:
-        raise ValueError("Train and Test sizes are Wrong!!!!")
-        
-    trainRuns, testRuns = train_test_split(
-        allRuns, 
-        train_size=trainSize,
-        test_size=testSize, 
-        random_state=random_state
-    )
-
-    # When data regarding G10C11 (last pair) is NAN then trainig the function below does not work
-    X_train, y_train,_ = prepare_sequence_data_for_rfr(df, unzip_times, trainRuns)
-    
-   
-    printingColumns=X_train.loc[:, X_train.columns.str.contains('G10C11',case=False)]
-    print(f'X_train columns:\n {printingColumns.columns}')
+def train_RFRegressorModel(unzip_times, ModelPath, ModelName, X_train, y_train, random_state= 42):
     best_rfr_model=0
     best_params=0
     
-    X_test, y_test,_= prepare_sequence_data_for_rfr(df, unzip_times, testRuns)
-       
-    TestingColumns=X_train.loc[:, X_train.columns.str.contains('G10C11',case=False)]
-    print(f'X_test coumns:\n {TestingColumns.columns}')
-
-
     #Perform Cross-Validation and Tuning on Training Data
     best_rfr_model, best_params = perform_cross_validation_and_tuning(X_train, y_train, ModelPath, ModelName, n_folds=5)
     
-    # 4. Final Evaluation on the untouched Test Set
-    print("\nFinal Evaluation on Untouched Test Set...")
-    y_pred_test = best_rfr_model.predict(X_test)
-    final_mse = mean_squared_error(y_test, y_pred_test)
-    final_r2 = best_rfr_model.score(X_test, y_test)
-    
+  
     print("Final Model (Best RFR) performance:")
+    print(f"  Best {best_rfr_model}")
     print(f"  Best Parameters: {best_params}")
-    print(f"  Test Set R2: {final_r2:.4f}")
-    print(f"  Test Set Mean Squared Error (MSE): {final_mse:.2f} ns^2")
+
     return best_rfr_model, best_params 
 
 def train_unbinding_regressor_wide(df, separation_times, model_path,feature_cols,  train_percentage=0.8, num_trials=2, random_state_base=42):
@@ -1214,7 +1209,7 @@ def train_unbinding_regressor_wide(df, separation_times, model_path,feature_cols
             # X_test_agg, y_test = get_frame_level_X_Y(df,  test_runs, separation_times, feature_cols)
             # Define RF Regressor and param grid
         elif Option==2:
-            X_train_agg, X_test_agg, y_train, y_test,_ = prepare_sequence_data_for_rfr(df, separation_times)
+            X_train_agg, X_test_agg, y_train, y_test,_ = prepare_AggregatedSequence_data_for_rfr(df, separation_times)
         print(f'X_train_agg: {X_train_agg.columns}')    
         reg = RandomForestRegressor(random_state=random_state_base + trial)
         param_grid = {
@@ -2021,22 +2016,19 @@ def predict_total_separation(
        
     # ---------- Scan early percentages ----------
     performance = []
-    early_grid = np.arange(0.05, 1.0, 0.05)
-    for pct in np.concatenate([early_grid,
+    early_grid = np.arange(0.25, 1.01, 0.25) # taking 25%, 50%, 75% and 100% of frames (0.25, 1.01, 0.25) 
+    refine_each_proportion_even_smaller1= [early_grid,
                                np.arange(early_grid[-1] + extra_step,
-                                         1.01, extra_step)]):
-        X, y,_= prepare_sequence_data_for_rfr(data, total_sep, data['run_id'].unique(), pct)
+                                         1.01, extra_step)]
+
+    for pct in np.concatenate(refine_each_proportion_even_smaller1):
+
+        X, y,_= prepare_AggregatedSequence_data_for_rfr(data, total_sep, data['run_id'].unique(), pct)
+        print(f'............... pct: {pct}')
         run_lengths = data.groupby('run_id')['Frame'].max()
         if 'run_id' in X.columns:
             X = X.drop(columns=['run_id'])
         if X is None: continue
-        '''
-        common = X.index.intersection(total_sep.index)
-        if len(common) < 10: continue
-    
-        X = X.loc[common]
-        y = total_sep.loc[common]
-        '''
 
         y_pred = LoadedModel.predict(X)
     
@@ -3014,12 +3006,12 @@ def model_training_HIGH_ACCURACY(df, separation_frames, model_path='zipper_best_
     
 #     return per_run  # return detailed results
 
-def evaluate_model_on_new_data(Name, FigPath,
+def evaluate_model_on_new_data(Name, EvaluationSet, FigPath,
     model: RandomForestRegressor, 
-    df_new: pd.DataFrame, # This must be the RAW time-series data for the test runs
+    X, y_true, run_ids,
     unzip_times: pd.Series,
     feature_cols,
-    timeframe_fraction = 0.8 ): 
+    timeframe_fraction = 1.0 ): 
     """
     Comprehensive evaluation & visualization of the trained zipper model on new data.
     
@@ -3027,23 +3019,19 @@ def evaluate_model_on_new_data(Name, FigPath,
 
     print("\nPreparing data for prediction...")
   
-    all_runs = df_new['run_id'].unique()
-    X, y_true, run_ids= prepare_sequence_data_for_rfr(df_new, unzip_times, all_runs)
-
     print(f"Prediction matrix created with {len(X)} runs and {X.shape[1]} aggregated features.")
     #print(f'X_new cols: {X.columns}')
     # 2. Predict on the Aggregated Data (Unchanged)
     print("Predicting...")
 
-        
+    print(f'run_id:\n {run_ids}')    
     y_pred= model.predict(X)
-    
     per_run = pd.DataFrame({
         'y_true': y_true.values,
         'y_pred': y_pred,
         # FIX: Explicitly extract the values from the index as a NumPy array 
         # to ensure the 'run_id' column is created successfully.
-        'run_id': run_ids
+        #'run_id': run_ids
     })
     
     per_run['error'] = per_run['y_pred'] - per_run['y_true']
@@ -3055,7 +3043,7 @@ def evaluate_model_on_new_data(Name, FigPath,
     mape = np.mean(np.abs((per_run['y_true']- per_run['y_pred']) / per_run['y_true'])) * 100   # mean absolute % error
 
         
-    print("\n=== Loaded Model Performance (on the full dataset) ===")
+    print(f"\n=== Loaded Model Performance on the {EvaluationSet} set ===")
     print(f"MSE               : {mse:,.2f} frames²")
     print(f"RMSE              : {np.sqrt(mse):,.2f} frames")
     print(f"MAE               : {mae:,.2f} frames")
@@ -3403,6 +3391,16 @@ def compute_unbinding_order(data):
     
     return unzip_orders
 
+def prepare_Sequence_data_for_rfr(NewData, unbindingTime, ChosenRuns): # This is without min, max, mean, std aggregation of features
+    X_samples=NewData[NewData['run_id'].isin(ChosenRuns)].copy()
+    feature_cols = [col for col in NewData.columns 
+                if col not in ['run_id', 'Frame', 'total_separation_frame']]
+    X=X_samples[feature_cols]
+    target_df = unbindingTime.rename('unzip_time_ns').reset_index()
+    merged_data = pd.merge(X_samples, target_df, on='run_id', how='inner')
+    Y= merged_data[merged_data['run_id'].isin(ChosenRuns)]['unzip_time_ns']
+    return X, Y
+
 def main(AllPath, modelPath, Name, SavePlotAdress):
     # All the features in our study
     NrReplicas=100
@@ -3410,7 +3408,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     RowData, unbindingTime = load_allFeatures_data(AllPath, FeaturesList) #this considers only the data until unbinding frame
     #RowData, unbindingTime =load_allFeatures_data_ExceptNAN(AllPath, FeaturesList)
     if (len(unbindingTime) != NrReplicas):
-        raise ValueError(f"Wrong length for unbindingTime!")
+        raise ValueError("Wrong length for unbindingTime!")
     print(f'\nMax unbindingTime is {unbindingTime.max()} in Run {unbindingTime.idxmax()}, min unbinding is {unbindingTime.min()} in Run {unbindingTime.idxmin()}\n')
 
     # Create a dataframe in which each column is eachfeature for each basepair and remove all NAN columns from the last basepair
@@ -3424,76 +3422,123 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     NewColFeatures=[f'{i}_{j}' for i in FeaturesList for j in BasePairs_DNA_RNA_Formet]
     AllColms=['Frame', 'run_id']+ NewColFeatures
     Featres_and_runID=['Frame']+ NewColFeatures
-     
-    #find_total_separation_frame(NewData, unbindingTime)
-    #model_training(NewData, unbindingTime)  
-
-    # print(f'DataWithFeaturesPerBasePair:\n {DataWithFeaturesPerBasePair}')
-    #NewData=RowData
+    
+    # Impute data
     NewData=DataWithFeaturesPerBasePair
-    ImputeData=False
-    if ImputeData==True:
-        NewData= DataImputation(DataWithFeaturesPerBasePair)
+    
+    #................ Dividing data into training and testing
+    # Prepare data for training the model, making mean, std, min, max for each feature
+    allRuns= NewData['run_id'].unique()
+
+    #Preparing for training and testing sets
+    trainSize = 0.9
+    testSize = 1 - trainSize
+    if trainSize+testSize !=1:
+        raise ValueError("Train and Test sizes are Wrong!!!!")
+    random_state= 42
+        
+    trainRuns, testRuns = train_test_split(
+        allRuns, 
+        train_size=trainSize,
+        test_size=testSize, 
+        random_state=random_state
+    )
+
+    #X_Train_, Y_Train, train_runID = prepare_AggregatedSequence_data_for_rfr(NewData, unbindingTime, trainRuns)# for all runs
+    # X_Test, Y_Test, test_runID= prepare_AggregatedSequence_data_for_rfr(NewData, unbindingTime, testRuns)  # for all runs
+    _, _, test_runID= prepare_AggregatedSequence_data_for_rfr(NewData, unbindingTime, testRuns)
+    X_Train, Y_Train=prepare_Sequence_data_for_rfr(NewData, unbindingTime, trainRuns)
+    X_Test, Y_Test=prepare_Sequence_data_for_rfr(NewData, unbindingTime, testRuns)
+    #test_runID=testRuns
+    train_runID=trainRuns
+    print(f'test_runID:\n{test_runID}')
+    print(f'testRuns:\n{testRuns}')
+    # ............ Prepare for training
+    ModelFileName='RF_CV_6Features_new.mkl'
+
+    TrainingOnAllFramesModel=False
+    if TrainingOnAllFramesModel==True:
+        BestModel, BestMetrics = train_RFRegressorModel(unbindingTime, SavePlotAdress, ModelFileName, X_Train, Y_Train, random_state )
+        # Evaluation on the untouched Test Set
+        print("\nFinal Evaluation on Test Set...")
+        y_pred_test = BestModel.predict(X_Test)
+        final_mse = mean_squared_error(Y_Test, y_pred_test)
+        final_r2 = BestModel.score(X_Test, Y_Test)
+        print(f"  Test Set R2: {final_r2:.4f}")
+        print(f"  Test Set Mean Squared Error (MSE): {final_mse:.2f} ns^2")
+        print('.'*70)
+        print(f'BestMetrics:\n {BestMetrics}')          
+
+    TrainingOnPartialFramesModel=False
+    if TrainingOnPartialFramesModel==True:
+        early_grid = [1.0] #np.arange(0.25, 1.01, 0.25) # taking 25%, 50%, 75% and 100% of frames (0.25, 1.01, 0.25) 
+        for pct in early_grid:
+            X_tr, Y_tr, train_runID= prepare_AggregatedSequence_data_for_rfr(NewData, unbindingTime, trainRuns, pct)
+            X_Te, Y_Te, test_runID= prepare_AggregatedSequence_data_for_rfr(NewData, unbindingTime, testRuns, pct)  
+            
+            partName=f"RF_CV_6Features_{pct}.mkl"
+            print(f'partName: {partName}')
+            BestModel, BestMetrics_ = train_RFRegressorModel(unbindingTime, SavePlotAdress, ModelFileName, X_tr, Y_tr,  random_state )
+            # Evaluation on the Test Set
+            print("\nFinal Evaluation on Test Set...")
+            y_predTest = BestModel.predict(X_Te)
+            final_mse_ = mean_squared_error(Y_Te, y_predTest)
+            final_r2_ = BestModel.score(X_Te, Y_Te)
+            print(f"  Test Set R2: {final_r2_:.4f}")
+            print(f"  Test Set Mean Squared Error (MSE): {final_mse_:.2f} ns^2")
+            print('.'*70)
+            print(f'BestMetrics:\n {BestMetrics_}')      
+            
+            # # modelPath=os.path.join(modelPath, ModelFileName)
+            # # if Path(modelPath).exists():
+            # #     loaded_model = joblib.load(modelPath)
+            # #     print(f"Loadeding {ModelFileName} model ...")
+            # # else:
+            # #     print(f"File not found: {modelPath}")
+            # EvaluationSet="Train"
+            # results = evaluate_model_on_new_data(Name,EvaluationSet, SavePlotAdress,  BestModel, X_tr, Y_tr, train_runID, unbindingTime, NewColFeatures ) 
+            # EvaluationSet="Test"
+            # results = evaluate_model_on_new_data(Name,EvaluationSet, SavePlotAdress,  BestModel, X_Te, Y_Te, test_runID, unbindingTime, NewColFeatures ) 
+            
     pd.set_option('display.max_columns', None)
     
-    # print(f'NewData:\n {NewData}')
-    # print(f'OldData:\n {RowData}')
-    
-    allRuns= RowData['run_id'].unique()
-    # if trainSize+testSize !=1:
-    #     raise ValueError("Train and Test sizes are Wrong!!!!")
-        
-    # trainRuns, testRuns = train_test_split(
-    #     allRuns, 
-    #     train_size=trainSize,
-    #     test_size=testSize, 
-    #     random_state=random_state
-    # )
 
     # When data regarding G10C11 (last pair) is NAN then trainig the function below does not work, should use DataImputation
-    # X, Y, run_ids= prepare_sequence_data_for_rfr(RowData, unbindingTime, allRuns)
+    # X, Y, run_ids= prepare_AggregatedSequence_data_for_rfr(RowData, unbindingTime, allRuns)
     # print(f'OldData:\n {X}')
 
     slidingWindow =False
     if slidingWindow==True:
         plot_Mean_SD_all_windows(RowData, SavePlotAdress, Name, feature_name='hbond', n=10)
-         
-    ModelFileName='RF_CV_6Features.mkl'
-    
-    #To tain Data must be iomputed, i.e., Training only works with ImputeData: True
-    TrainingModel=False
-    if TrainingModel==True:
-        trainSize = 0.8
-        testSize = 1-trainSize
-        random_state= 42
 
-        BestModel, BestMetrics = train_RFRegressorModel(NewData, unbindingTime, SavePlotAdress,ModelFileName, trainSize, testSize,random_state )
-        print('.'*70)
-        print(f'BestMetrics:\n {BestMetrics}')
-  
-        #train_robust_averaged_rf_model(NewData, unbindingTime, modelPath)
-        #model_training_HIGH_ACCURACY(NewData, unbindingTime, modelPath)
-    # ---- Load the EXACT model ----
-   # loaded_model=True
-    # if (loaded_model is not None):
-    modelPath=os.path.join(modelPath, ModelFileName)
-    if Path(modelPath).exists():
-        loaded_model = joblib.load(modelPath)
-        print(f"Loadeding {ModelFileName} model ...")
-    else:
-        print(f"File not found: {modelPath}")
+    #---- Load the EXACT model ----
+    loaded_model=True
+    if (loaded_model is not None):
+        modelPath=os.path.join(modelPath, ModelFileName)
+        print(f'Model Path is {modelPath}')
+        if Path(modelPath).exists():
+            loaded_model = joblib.load(modelPath)
+            print(f"Loadeding {ModelFileName} model ...")
+        else:
+            print(f"File not found: {modelPath}")
         
     fianl_results=True
     if fianl_results==True :
-        predict_total_separation(NewData, loaded_model, unbindingTime, SavePlotAdress, Name)
-        plot_Mean_SD_all_windows(RowData, SavePlotAdress, Name, feature_name='hbond', n=10)
-        results = evaluate_model_on_new_data(Name,SavePlotAdress,  loaded_model, NewData, unbindingTime, NewColFeatures ) 
-        plot_combined_feature_importance_custom_stack(loaded_model,FeaturesList, Name, SavePlotAdress)
+        #predict_total_separation(NewData, loaded_model, unbindingTime, SavePlotAdress, Name)
+        #plot_Mean_SD_all_windows(RowData, SavePlotAdress, Name, feature_name='hbond', n=10)
+    #     early_grid = np.arange(0.25, 1.01, 0.25) # taking 25%, 50%, 75% and 100% of frames (0.25, 1.01, 0.25) 
+    #     refine_each_proportion_even_smaller1= [early_grid,
+    #                                np.arange(early_grid[-1] + extra_step,
+    #                                          1.01, extra_step)]
+    # # %%
+    #     for pct in np.concatenate(refine_each_proportion_even_smaller1):
+        results = evaluate_model_on_new_data(Name, 'Test', SavePlotAdress, loaded_model, X_Test, Y_Test, test_runID, unbindingTime, NewColFeatures) 
+        #plot_combined_feature_importance_custom_stack(loaded_model,FeaturesList, Name, SavePlotAdress)
 
 
     PlotPerformanceOfModel= False
     if PlotPerformanceOfModel==True:
-        results = evaluate_model_on_new_data(Name,SavePlotAdress, loaded_model, NewData,unbindingTime, NewColFeatures ) 
+        results = evaluate_model_on_new_data(Name,'Test',SavePlotAdress, loaded_model, X_Test, Y_Test,test_runID,unbindingTime, NewColFeatures ) 
         #plot_feature_importances(loaded_model) # this is for all 6(features)*4(min, max, std, mean)*10(basepairs) features
         #plot_aggregated_feature_importance(loaded_model)# this is for only base pairs, sum of all features for each base pair
         #plot_aggregated_feature_importance_shiftedColor(loaded_model,FeaturesList)
@@ -3544,7 +3589,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
       
     
 if __name__ == "__main__":
-    system=3
+    system=1
     if system==1:
         name='all_PO System'
         fixedDataPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\all_PO'
