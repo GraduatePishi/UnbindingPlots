@@ -27,7 +27,8 @@ from itertools import product
 import random
 from scipy.stats import randint, uniform
 from typing import List, Dict
-
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
 
 # Define base pairs (1-20, 2-19, ..., 10-11)
 # BasePairs = [(i, 21-i) for i in range(1, 11)]
@@ -824,6 +825,7 @@ def prepare_AggregatedSequence_data_for_rfr(
    feature_df_raw: pd.DataFrame, 
     unzip_times: pd.Series, 
     PickedRuns,
+    startCutoff=1.0,
     timeframe_fraction: float = 1.0, # what fraction of time frame I want to use for training/analysis
 ):
     print(f"\nPreparing data using {timeframe_fraction*100:.0f}% cutoff frames and aggregation...")
@@ -848,9 +850,14 @@ def prepare_AggregatedSequence_data_for_rfr(
         
         if pd.isna(sep_frame) or group.empty:
             continue
+        
+        start_cutoff=int(sep_frame * startCutoff)
+        end_cutoff = int(sep_frame * timeframe_fraction)
+        if (start_cutoff >= end_cutoff ):
+            start_cutoff=1
             
-        cutoff = int(sep_frame * timeframe_fraction)
-        early_group = group[group['Frame'] <= cutoff]
+        #print(f'sep_frame: {sep_frame}, start: {start_cutoff}, end: {end_cutoff}')
+        early_group = group[(group['Frame']>=start_cutoff) & (group['Frame'] <= end_cutoff)]
         
         if early_group.empty:
             continue
@@ -888,17 +895,117 @@ def prepare_AggregatedSequence_data_for_rfr(
     target_df = unzip_times.rename('unzip_time_ns').reset_index()
     merged_data = pd.merge(aggregated_df, target_df, on='run_id', how='inner')
     
-    X = merged_data[merged_data['run_id'].isin(PickedRuns)].drop(columns=['run_id', 'unzip_time_ns'])
+    X = merged_data[merged_data['run_id'].isin(PickedRuns)].drop(columns=[ 'unzip_time_ns'])
     y= merged_data[merged_data['run_id'].isin(PickedRuns)]['unzip_time_ns']
     run_ids = merged_data['run_id'].values 
+    #print(f'merged_data: {merged_data.columns}')
     
-
+    #print(f'run_ids: {np.sort(run_ids)}')
     print(f"Data Split complete. X shape: {X.shape}, y shape: {y.shape}, run_ids shape: {run_ids.shape}")
-    max_frame = early_group['Frame'].max()
-    print(f"Max_frame in X: {max_frame}")
+    print(f"Max, Min frames in X: {y.max()}, {y.min()}")
     
     return X, y, run_ids
 
+def prepare_AggregatedSequence_data_for_rfr_ForAllData(
+feature_df_raw: pd.DataFrame,
+    unzip_times: pd.Series,           # index = run_id, value = total unzip_time_ns
+    PickedRuns=None,                  # If None, uses all runs in feature_df_raw
+    startCutoff: float = 1.0,
+    timeframe_fraction: float = 0.8,  # Use first 80% of frames for features
+):
+    print(f"\nPreparing aggregated data using first {timeframe_fraction*100:.0f}% frames...")
+
+    if PickedRuns is None:
+        PickedRuns = feature_df_raw['run_id'].unique()
+
+    feature_cols = [col for col in feature_df_raw.columns 
+                    if col not in ['run_id', 'Frame']]
+
+    agg_functions = ['mean', 'std', 'max', 'min']
+
+    final_agg_cols = [f'{col}_{stat}' for col in feature_cols for stat in agg_functions]
+
+    aggregated_data_list = []
+
+    for run_id in PickedRuns:
+        group = feature_df_raw[feature_df_raw['run_id'] == run_id].sort_values('Frame').reset_index(drop=True)
+        
+        sep_frame = unzip_times.get(run_id, np.nan)
+        if pd.isna(sep_frame) or group.empty:
+            continue
+
+        start_cutoff = int(sep_frame * startCutoff)
+        end_cutoff = int(sep_frame * timeframe_fraction)
+        if start_cutoff >= end_cutoff or start_cutoff < 1:
+            start_cutoff = 1
+
+        early_group = group[(group['Frame'] >= start_cutoff) & (group['Frame'] <= end_cutoff)]
+
+        if early_group.empty:
+            continue
+
+        # Aggregate
+        agg_df = early_group[feature_cols].agg(agg_functions)
+        agg_values_flat = agg_df.T.values.flatten()
+
+        row = pd.DataFrame(data=[agg_values_flat], columns=final_agg_cols)
+        row['run_id'] = run_id
+
+        # Extra useful features for zipper physics
+        feature1_cols = [col for col in feature_cols if 'feature 1' in str(col).lower() or 
+                        'bond' in str(col).lower() or 'feature1' in str(col).lower()]
+        if feature1_cols and not early_group[feature1_cols].empty:
+            bonds = early_group[feature1_cols]
+            row['weakest_bond_mean'] = bonds.min(axis=1).mean()
+            row['num_weak_pairs'] = (bonds < 0.1).any(axis=1).mean()
+            row['bond_spread_mean'] = (bonds.max(axis=1) - bonds.min(axis=1)).mean()
+
+        aggregated_data_list.append(row)
+
+    if not aggregated_data_list:
+        raise ValueError("No valid runs after aggregation.")
+
+    aggregated_df = pd.concat(aggregated_data_list, ignore_index=True)
+
+    # Add target (total time until full separation)
+    target_df = unzip_times.to_frame(name='unzip_time_ns').reset_index(names='run_id')
+    merged_data = pd.merge(aggregated_df, target_df, on='run_id', how='inner')
+
+    print(f"Aggregation completed: {len(merged_data)} runs")
+    print(f"X shape will be: {merged_data.drop(columns=['unzip_time_ns']).shape}")
+
+    return merged_data
+
+def split_aggregated_data(merged_data: pd.DataFrame, test_size=0.2, random_state=42):
+    """
+    Randomly split the aggregated data into 80% train and 20% test runs.
+    """
+    print(f"Splitting data: {1-test_size:.0%} train / {test_size:.0%} test...")
+
+    # Get unique run_ids and split them
+    unique_runs = merged_data['run_id'].unique()
+    train_runs, test_runs = train_test_split(
+        unique_runs, 
+        test_size=test_size, 
+        random_state=random_state
+    )
+
+    train_df = merged_data[merged_data['run_id'].isin(train_runs)].copy()
+    test_df  = merged_data[merged_data['run_id'].isin(test_runs)].copy()
+
+    # Prepare X, y, run_ids
+    X_train = train_df.drop(columns=['unzip_time_ns'])
+    y_train = train_df['unzip_time_ns'].copy()
+    run_ids_train = train_df['run_id'].values
+
+    X_test = test_df.drop(columns=['unzip_time_ns'])
+    y_test = test_df['unzip_time_ns'].copy()
+    run_ids_test = test_df['run_id'].values
+
+    print(f"Train set: {len(train_df)} runs with max, min unbindingTime: {y_train.max()}, {y_train.min()}")
+    print(f"Test set : {len(test_df)} runs with max, min unbindingTime: {y_test.max()}, {y_test.min()}")
+
+    return X_train, y_train, run_ids_train, X_test, y_test, run_ids_test
 
 def aggregate_early_data(df, runs, separation_times,feature_cols, early_fraction=0.8):
     aggregated_rows = []
@@ -1068,6 +1175,7 @@ def train_robust_averaged_rf_model(
 def perform_cross_validation_and_tuning(
     X_train: pd.DataFrame, 
     y_train: pd.Series, 
+    run_ids_train,
     model_path,
     ModelName, 
     n_folds: int = 5) :
@@ -1082,93 +1190,102 @@ def perform_cross_validation_and_tuning(
     Returns:
         best_model, best_params found by the search.
     """
-    print(f"\nPerforming {n_folds}-Fold Cross-Validation for Hyperparameter Tuning...")
 
     # Define the parameter grid to search over
+    # param_grid = {
+    #     # Max depth of the tree (prevents overfitting)
+    #     'max_depth': [None, 8, 10, 20], #[None, 8, 10, 20], #
+    #     # Minimum number of samples required to split an internal node
+    #     'min_samples_split': [2, 4, 5 , 8, 10], #,
+    #     # Number of trees in the forest (try a few common values)
+    #     'n_estimators': [50, 100, 200], #[50, 100,200, 300, 500], #
+    #     'min_samples_leaf': [1, 2, 4],
+    #     'max_features': ['sqrt', 'log2', None],
+    #     'bootstrap': [True]
+    # }
     param_grid = {
-        # Max depth of the tree (prevents overfitting)
-        'max_depth': [10],#[None, 10, 20], #[None, 8, 10, 20], #
-        # Minimum number of samples required to split an internal node
-        'min_samples_split': [2],#[2, 5], #[2, 4, 5, 8], #,
-        # Number of trees in the forest (try a few common values)
-        'n_estimators': [200],#[50, 100, 200], #[50, 100,200, 300, 500], #
-        'min_samples_leaf': [1, 2, 4],
-        'max_features': ['sqrt', 'log2', None]
+        'n_estimators': [1000],
+        'max_depth': [ 8],           # Allow shallower trees
+        'max_features': [ 'log2'],
+        'min_samples_leaf': [2, 4], # Much higher than 1 → prevents memorizing runs
+        'min_samples_split': [4, 5],
+        'bootstrap': [True],
+        #'max_samples': [0.6, 0.7],          # Row subsampling for extra regularization
+        'oob_score': [True]
     }
 
     # Initialize the base model
-    rfr = RandomForestRegressor(random_state=42)
-
-    # Initialize GridSearchCV
-    # cv=n_folds tells it to use K-Fold cross-validation
-    # scoring='neg_mean_squared_error' is minimized (lower is better)
+    rfr = RandomForestRegressor(random_state=42, oob_score=True)
+    cv = GroupKFold(n_splits=n_folds)
     scoring = {
     'MAE': 'neg_mean_absolute_error',
     'MSE': 'neg_mean_squared_error',
     'R2': 'r2'
     }
-    GridSearch=False
+    RandomIter=80
+    GridSearch=True
     if GridSearch:
         grid_search = GridSearchCV(
             estimator=rfr, 
             param_grid=param_grid, 
-            cv=n_folds, 
+            cv=cv, 
             scoring=scoring, 
             refit='R2',
-            verbose=3, # 3 when I want to print details
-            n_jobs=1  # Use all available cores for faster computation
+            verbose=1, # 3 when I want to print details and 1 for not printing
+            n_jobs=-1  # Use all available cores for faster computation
         )
+        total_fits = f'{len(param_grid['n_estimators'])} * {len(param_grid['max_depth'])} *  {len(param_grid['min_samples_leaf'])} * {len(param_grid['max_features'])} * {n_folds}'
+        print("Starting GridSearchCV with GroupKFold ...")
+        print(f'GridSearchCV: Total fits = {total_fits}')
     else:
         grid_search = RandomizedSearchCV(
         estimator=rfr,
         param_distributions=param_grid,
-        n_iter=15,          # you can increase for more search
-        cv=n_folds,
+        n_iter=RandomIter,          # you can increase for more search
+        cv=cv,
         scoring=scoring,
         refit='R2',
         random_state=42,
-        n_jobs=-2,
-        verbose=3,
+        n_jobs=-1,
+        verbose=1,
         return_train_score=True,
         error_score='raise',
-    )
+        )
+        print("Starting RandomizedSearchCV with GroupKFold ...")
+        print(f'\nRandomizedSearchCV: Searching {RandomIter} random combinations '
+          f'with {n_folds}-fold CV → total {RandomIter * n_folds} fits\n')
 
     # Run the grid search (this trains n_estimators * max_depth * min_samples_split * n_folds models)
-    print(f'\nn_estimators * max_depth * min_samples_split * n_folds ={len(param_grid['n_estimators'])}x{len(param_grid['max_depth'])}x{len(param_grid['min_samples_split'])}x{n_folds} = {len(param_grid['n_estimators'])*len(param_grid['max_depth'])*len(param_grid['min_samples_split'])*n_folds} fits\n')
+    #print(f'\nn_estimators * max_depth * min_samples_split * n_folds ={len(param_grid['n_estimators'])}x{len(param_grid['max_depth'])}x{len(param_grid['min_samples_split'])}x{n_folds} = {len(param_grid['n_estimators'])*len(param_grid['max_depth'])*len(param_grid['min_samples_split'])*n_folds} fits\n')
+
     with joblib.parallel_backend('threading'):
-        grid_search.fit(X_train, y_train)
+        grid_search.fit(X_train, y_train, groups=run_ids_train)
 
-    results = grid_search.cv_results_
-    best_index = grid_search.best_index_
+    best_model = grid_search.best_estimator_
     best_params = grid_search.best_params_
-    best_score = grid_search.best_score_ # Negate to get positive MSE
+    best_cv_r2 = grid_search.best_score_
+
+    print("\n=== Tuning Complete ===")
+    print(f"Best CV R²          : {best_cv_r2:.4f}")
+    print("Best parameters:")
+    for key, value in best_params.items():
+        print(f"  {key:<20}: {value}")
     
-    print('.'*70)
-    print("Best parameters:", best_params)
-    print("Best R2:", results['mean_test_R2'][best_index])
-    print("Best MSE:", results['mean_test_MSE'][best_index])
-    print("Best MAE:", results['mean_test_MAE'][best_index])
+    # Save the best model
+    os.makedirs(model_path, exist_ok=True)
+    save_path = os.path.join(model_path, ModelName)
+    joblib.dump(best_model, save_path)
+    print(f"\nBest model saved → {save_path}")
 
-    print(f"\nTuning Complete.\nBest parameters found: {best_params}")
-    print(f"Best cross-validated R2 on training data: {best_score:.2f} ")
+    return best_model, best_params
 
-        # Save the averaged model
-    joblib.dump(grid_search.best_estimator_, os.path.join(model_path, ModelName))
-    print(f"Model + info saved → {model_path}")
-    return grid_search.best_estimator_, best_params
-
-def train_RFRegressorModel(unzip_times, ModelPath, ModelName, X_train, y_train, random_state= 42):
+def train_RFRegressorModel(unzip_times, ModelPath, ModelName, X_train, y_train,train_runID, random_state= 42):
     best_rfr_model=0
     best_params=0
     
     #Perform Cross-Validation and Tuning on Training Data
-    best_rfr_model, best_params = perform_cross_validation_and_tuning(X_train, y_train, ModelPath, ModelName, n_folds=5)
+    best_rfr_model, best_params = perform_cross_validation_and_tuning(X_train, y_train, train_runID, ModelPath, ModelName, n_folds=5)
     
-  
-    print("Final Model (Best RFR) performance:")
-    print(f"  Best {best_rfr_model}")
-    print(f"  Best Parameters: {best_params}")
-
     return best_rfr_model, best_params 
 
 def train_unbinding_regressor_wide(df, separation_times, model_path,feature_cols,  train_percentage=0.8, num_trials=2, random_state_base=42):
@@ -3006,138 +3123,238 @@ def model_training_HIGH_ACCURACY(df, separation_frames, model_path='zipper_best_
     
 #     return per_run  # return detailed results
 
-def evaluate_model_on_new_data(Name, EvaluationSet, FigPath,
+def evaluate_model_on_train_test_data(Name, FigPath,
     model: RandomForestRegressor, 
-    X, y_true, run_ids,
+    X_train, Y_train, run_ids,
+    X_test, Y_test,
     unzip_times: pd.Series,
     feature_cols,
     timeframe_fraction = 1.0 ): 
     """
-    Comprehensive evaluation & visualization of the trained zipper model on new data.
+    Comprehensive evaluation & visualization of the trained zipper model on train and test data.
     
     """
-
-    print("\nPreparing data for prediction...")
-  
-    print(f"Prediction matrix created with {len(X)} runs and {X.shape[1]} aggregated features.")
-    #print(f'X_new cols: {X.columns}')
-    # 2. Predict on the Aggregated Data (Unchanged)
-    print("Predicting...")
-
-    print(f'run_id:\n {run_ids}')    
-    y_pred= model.predict(X)
-    per_run = pd.DataFrame({
-        'y_true': y_true.values,
-        'y_pred': y_pred,
-        # FIX: Explicitly extract the values from the index as a NumPy array 
-        # to ensure the 'run_id' column is created successfully.
-        #'run_id': run_ids
-    })
+    datasets = [
+        ("Train", X_train, Y_train),
+        ("Test",  X_test,  Y_test)
+    ]
     
-    per_run['error'] = per_run['y_pred'] - per_run['y_true']
-    per_run['abs_error'] = per_run['error'].abs()
+    y_preds = []
+    metrics = []
     
-    mae = mean_absolute_error(per_run['y_true'], per_run['y_pred'])
-    mse  = mean_squared_error(per_run['y_true'], per_run['y_pred'])
-    r2 = r2_score(per_run['y_true'], per_run['y_pred'])
-    mape = np.mean(np.abs((per_run['y_true']- per_run['y_pred']) / per_run['y_true'])) * 100   # mean absolute % error
+    for set_name, X_data, y_true in datasets:
+        print(f"\nPreparing data for prediction on {set_name} set ...")
+        print(f"Prediction matrix {len(X_data)} runs x {X_data.shape[1]} features.")
+     
+        y_pred= model.predict(X_data)
+        y_preds.append(y_pred)
+        print(f"True Label {len(y_true)} runs x {y_true.shape} features.")
+        print(f"Predicted Label uns x {y_pred.shape} features.")
+        #Calculate metrics
+        mae = mean_absolute_error(y_true, y_pred)
+        mse  = mean_squared_error(y_true, y_pred)
+        r2 = r2_score(y_true, y_pred)
+        mape = np.mean(np.abs((y_true- y_pred) / y_true)) * 100 if np.all(y_true != 0) else np.nan  # mean absolute % error
+    
+        percentage=timeframe_fraction*100    
+        print(f"=== Loaded Model Performance on {set_name}: {percentage:.0f}% frames===")
+        print(f"MSE               : {mse:,.2f} frames²")
+        print(f"RMSE              : {np.sqrt(mse):,.2f} frames")
+        print(f"MAE               : {mae:,.2f} frames")
+        print(f"R²                : {r2:.4f}")
+        print(f"Mean Abs % Error  : {mape:.2f} %")
+        print(f"Mean true remaining frames : {y_true.mean():.1f}")
+        print(f"Mean predicted            : {y_pred.mean():.1f}")
+    
+        metrics.append((mae, mse, r2, mape))
+    # Unpack for easier use
+    y_train_pred, y_test_pred = y_preds
+    mae_train, mse_train, r2_train, mape_train = metrics[0]
+    mae_test,  mse_test,  r2_test,  mape_test  = metrics[1]
 
-        
-    print(f"\n=== Loaded Model Performance on the {EvaluationSet} set ===")
-    print(f"MSE               : {mse:,.2f} frames²")
-    print(f"RMSE              : {np.sqrt(mse):,.2f} frames")
-    print(f"MAE               : {mae:,.2f} frames")
-    print(f"R²                : {r2:.4f}")
-    print(f"Mean Abs % Error  : {mape:.2f} %")
-    print(f"Mean true remaining frames : {y_true.mean():.1f}")
-    print(f"Mean predicted            : {y_pred.mean():.1f}")
+    # ====================== PLOTTING ======================
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(9, 12), sharex=True, sharey=True)
 
-    # Plot 1: True vs Predicted (per run)
-    plt.figure(figsize=(6,6))
-    plt.scatter(y_true, y_pred, alpha=0.6)
-    plt.plot([y_true.min(), y_true.max()], [y_true.min(), y_true.max()], 'r--')
-    plt.xlabel('True Unbinding Time')
-    plt.ylabel('Predicted Unbinding Time')
-    plt.title(f'{Name}: Prediction quality, True vs Predicted  (R² = {r2:.3f})')
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.savefig(os.path.join(FigPath, f'{Name}_PredictionQuality_True_vs_Predicted.png'), bbox_inches='tight')
-    plt.show()
+    # Common axis limits
+    all_true = np.concatenate([Y_train.values, Y_test.values])
+    all_pred = np.concatenate([y_train_pred, y_test_pred])
+    min_val = min(all_true.min(), all_pred.min()) * 0.95
+    max_val = max(all_true.max(), all_pred.max()) * 1.05
 
-    # Plot 2: Error Distribution
-    #ax2 = plt.subplot(2, 3, 2)
-    sns.histplot(per_run['error'], kde=True, bins=15,  color='skyblue', edgecolor='black')
-    plt.axvline(0, color='red', linestyle='--', label='Zero Error')
-    plt.xlabel('Prediction Error (Predicted - True) [ns]')
-    plt.title(f'{Name}: Error Distribution (MAE = {mae:.1f})')
-    plt.legend()
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.show()
+    # Training plot (top)
+    ax1.scatter(Y_train, y_train_pred, alpha=0.7, color='tab:blue', s=40)
+    ax1.plot([min_val, max_val], [min_val, max_val], 'r--', lw=2.5, label='Perfect Prediction')
+    ax1.set_title(f'Training Set\nR² = {r2_train:.3f} | MAE = {mae_train:.1f} frames', 
+                  fontsize=16, pad=12)
+    ax1.legend(fontsize=12)
 
-    # Plot 3: Absolute Error vs Run Length
-    #ax3 = plt.subplot(2, 3, 3)
-    sns.scatterplot(data=per_run, x='y_true', y='abs_error',  alpha=0.7)
-    plt.xlabel('True Unbinding Time (ns)')
-    plt.ylabel('Absolute Error (ns)')
-    plt.title(f'{Name}: Error vs Unbinding Time')
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.show()
+    # Test plot (bottom)
+    ax2.scatter(Y_test, y_test_pred, alpha=0.7, color='tab:orange', s=40)
+    ax2.plot([min_val, max_val], [min_val, max_val], 'r--', lw=2.5, label='Perfect Prediction')
+    ax2.set_title(f'Test Set \nR² = {r2_test:.3f} | MAE = {mae_test:.1f} frames', 
+                  fontsize=16, pad=12)
+    ax2.set_xlabel('True Unbinding Time (frames)', fontsize=16, labelpad=12)
+    ax2.legend(fontsize=12)
 
-    # Plot 4: Feature Importance (From the Trained Model)
-    #ax4 = plt.subplot(2, 3, 4)
-    if hasattr(model, 'feature_importances_'):
-        importances = pd.Series(model.feature_importances_, index=X.columns)
-        top_10 = importances.nlargest(10)
-        sns.barplot(x=top_10.values, y=top_10.index,  color='darkgreen')
-        plt.title(f'{Name}: Top 10 Feature Importances')
-        plt.xlabel('Importance Score')
-    else:
-        plt.text(0.5, 0.5, "Feature Importance Not Available", ha='center')
-        
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.show()
+    # Common styling
+    for ax in (ax1, ax2):
+        #ax.set_xlabel('True Unbinding Time (frames)', fontsize=16, labelpad=10)
+        ax.set_ylabel('Predicted Unbinding Time (frames)', fontsize=16, labelpad=10)
+        ax.tick_params(labelsize=14)
+        ax.grid(True, alpha=0.3)
+        ax.set_xlim(min_val, max_val)
+        ax.set_ylim(min_val, max_val)
+        ax.set_aspect('equal')
 
-    # Plot 5: Per-run error heatmap (sorted)
-    plt.figure(figsize=(12,4))
-    sorted_runs = per_run.sort_values('error')
-    im = plt.imshow(sorted_runs[['error']].T, aspect='auto', cmap='RdBu_r', 
-                    vmin=-max(abs(sorted_runs['error'])), vmax=max(abs(sorted_runs['error'])))
-    plt.colorbar(im,  label='Error (ns)', fraction=0.046, pad=0.04)
-    plt.yticks([0], ['Error'])
-    plt.xticks(range(len(sorted_runs)))
-    plt.gca().set_xticklabels(sorted_runs['run_id'], rotation=90, fontsize=8)
-    plt.title('f{Name}: Per-Run Errors (sorted by magnitude)')
-    plt.tight_layout()
-    plt.show()
+    fig.suptitle(f'{Name}\nTrue vs Predicted Unbinding Time\n'
+                 f'Timeframe = {timeframe_fraction*100:.0f}% of frames', 
+                 fontsize=18, y=0.96)
 
-    # Final Summary Text
-    plt.figure(figsize=(8, 6))
-    plt.axis('off')
-    summary = f"""
-    MODEL PERFORMANCE SUMMARY
-    ─────────────────────────────
-    • Runs Tested      : {len(per_run)}
-    • MAE              : {mae:.2f} ns
-    • RMSE             : {np.sqrt(mse):.2f} ns
-    • R²               : {r2:.4f}
-    • Max error        : {per_run['abs_error'].max():.0f} ns
-    • Median error     : {per_run['abs_error'].median():.1f} ns
-    • ± 10ns Accuracy  : {(per_run['abs_error'] <= 10).mean():.1%}
-
-    Model generalizes well!
-    """
-    plt.text(0.05, 0.8, summary, fontsize=12, fontfamily='monospace', 
-             verticalalignment='top')
-
-    plt.suptitle(f'{Name}: Zipper Separation Prediction Model - Performance on New Data', 
-                 fontsize=16, fontweight='bold', y=0.98)
     plt.tight_layout(rect=[0, 0, 1, 0.95])
+    
+    # save_path = os.path.join(FigPath, f'{Name}_True_vs_Predicted_Train_vs_Test.png')
+    # plt.savefig(save_path, bbox_inches='tight', dpi=300)
+    plt.show()
+
+    #print(f"\nPlot successfully saved to:\n{save_path}")
+
+
+    # ====================== Plot 2: Error Distribution (Training vs Testing) ======================
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(9, 10), sharex=True, sharey=True)
+
+    # Calculate errors
+    train_error = y_train_pred - Y_train
+    test_error = y_test_pred - Y_test
+
+    # Determine common limits for both axes
+    all_errors = np.concatenate([train_error, test_error])
+    min_err = all_errors.min() * 1.05
+    max_err = all_errors.max() * 1.05
+
+    # Get max count (density) across both histograms for common y-axis
+    max_count = 0
+    for errors in [train_error, test_error]:
+        counts, _ = np.histogram(errors, bins=15)
+        max_count = max(max_count, counts.max())
+
+    y_max = max_count * 1.15   # Add some headroom
+
+    # Training Error Distribution (Top)
+    sns.histplot(train_error, kde=True, bins=15, color='skyblue', edgecolor='black', ax=ax1)
+    ax1.axvline(0, color='red', linestyle='--', label='Zero Error')
+    ax1.set_title(f'Training Set - Error Distribution (MAE = {mae_train:.1f} frames)', 
+                  fontsize=16, pad=12)
+    ax1.set_ylabel('Count', fontsize=14)
+    ax1.legend(fontsize=12)
+    ax1.grid(True, alpha=0.3)
+    ax1.set_xlim(min_err, max_err)
+    ax1.set_ylim(0, y_max)
+
+    # Testing Error Distribution (Bottom)
+    sns.histplot(test_error, kde=True, bins=15, color='salmon', edgecolor='black', ax=ax2)
+    ax2.axvline(0, color='red', linestyle='--', label='Zero Error')
+    ax2.set_title(f'Test Set  - Error Distribution (MAE = {mae_test:.1f} frames)', 
+                  fontsize=16, pad=12)
+    ax2.set_xlabel('Prediction Error (Predicted - True) frames', fontsize=14)
+    ax2.set_ylabel('Count', fontsize=14)
+    ax2.legend(fontsize=12)
+    ax2.grid(True, alpha=0.3)
+    ax2.set_xlim(min_err, max_err)
+    ax2.set_ylim(0, y_max)
+
+    fig.suptitle(f'{Name}: Error Distribution\nTimeframe = {percentage:.0f}% of frames', 
+                 fontsize=18, y=0.96)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    
+    # Save the figure
+    # save_path = os.path.join(FigPath, f'{Name}_Error_Distribution_Train_vs_Test.png')
+    # plt.savefig(save_path, bbox_inches='tight', dpi=300)
     plt.show()
     
-    return per_run
+
+    # ====================== Plot 3: Absolute Error vs True Unbinding Time ======================
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(9, 10), sharex=True, sharey=True)
+
+    # Calculate absolute errors
+    train_abs_error = np.abs(y_train_pred - Y_train)
+    test_abs_error = np.abs(y_test_pred - Y_test)
+
+    # Determine common y-axis limit
+    all_abs_errors = np.concatenate([train_abs_error, test_abs_error])
+    y_max = all_abs_errors.max() * 1.12   # Add some headroom
+    
+    # Training: Absolute Error vs True Time (Top)
+    ax1.scatter(Y_train, train_abs_error, alpha=0.7, color='tab:blue', s=40)
+    ax1.set_title('Training Set - Absolute Error vs True Unbinding Time', 
+                  fontsize=16, pad=12)
+    ax1.set_ylabel('Absolute Error (frames)', fontsize=14)
+    ax1.grid(True, alpha=0.3)
+    ax1.set_ylim(0, y_max)
+
+    # Testing: Absolute Error vs True Time (Bottom)
+    ax2.scatter(Y_test, test_abs_error, alpha=0.7, color='tab:orange', s=40)
+    ax2.set_title('Test Set - Absolute Error vs True Unbinding Time', 
+                  fontsize=16, pad=12)
+    ax2.set_xlabel('True Unbinding Time (frames)', fontsize=14)
+    ax2.set_ylabel('Absolute Error (frames)', fontsize=14)
+    ax2.grid(True, alpha=0.3)
+    ax2.set_ylim(0, y_max)
+
+    fig.suptitle(f'{Name}: Absolute Error vs True Unbinding Time\n'
+                 f'Timeframe = {percentage:.0f}% of frames', 
+                 fontsize=18, y=0.96)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    
+    # Save the figure
+    # save_path = os.path.join(FigPath, f'{Name}_AbsError_vs_TrueTime_Train_vs_Test.png')
+    # plt.savefig(save_path, bbox_inches='tight', dpi=300)
+    plt.show()
+
+    # ====================== Plot 4: Feature Importance (Training vs Testing) ======================
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 11))
+
+    # Training Feature Importance (Top)
+    if hasattr(model, 'feature_importances_'):
+        importances = pd.Series(model.feature_importances_, index=X_train.columns)
+        top_10_train = importances.nlargest(10)
+        
+        sns.barplot(x=top_10_train.values, y=top_10_train.index, color='tab:blue', ax=ax1)
+        ax1.set_title('Training Set - Top 10 Feature Importances', fontsize=16, pad=12)
+        ax1.set_xlabel('Importance Score', fontsize=14)
+        ax1.set_ylabel('Feature', fontsize=14)
+        ax1.grid(True, alpha=0.3)
+    else:
+        ax1.text(0.5, 0.5, "Feature Importance Not Available", 
+                 ha='center', va='center', fontsize=14, transform=ax1.transAxes)
+        ax1.set_title('Training Set - Feature Importances', fontsize=16)
+
+    # Testing Feature Importance (Bottom)
+    if hasattr(model, 'feature_importances_'):
+        # For RandomForest, feature importance is the same for both sets
+        top_10_test = top_10_train  # reuse the same importances
+        
+        sns.barplot(x=top_10_test.values, y=top_10_test.index, color='tab:orange', ax=ax2)
+        ax2.set_title('Test Set - Top 10 Feature Importances', fontsize=16, pad=12)
+        ax2.set_xlabel('Importance Score', fontsize=14)
+        ax2.set_ylabel('Feature', fontsize=14)
+        ax2.grid(True, alpha=0.3)
+    else:
+        ax2.text(0.5, 0.5, "Feature Importance Not Available", 
+                 ha='center', va='center', fontsize=14, transform=ax2.transAxes)
+        ax2.set_title('Test Set - Feature Importances', fontsize=16)
+
+    fig.suptitle(f'{Name}: Top 10 Feature Importances\n'
+                 f'Timeframe = {percentage:.0f}% of frames', 
+                 fontsize=18, y=0.96)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    
+    # Save the figure
+    # save_path = os.path.join(FigPath, f'{Name}_Feature_Importance_Train_vs_Test.png')
+    # plt.savefig(save_path, bbox_inches='tight', dpi=300)
+    plt.show()
 
 def plot_Mean_SD_all_windows(data, FigPath, Name, feature_name='hbond', n=50): #sliding windows 
    
@@ -3391,15 +3608,183 @@ def compute_unbinding_order(data):
     
     return unzip_orders
 
+
+
 def prepare_Sequence_data_for_rfr(NewData, unbindingTime, ChosenRuns): # This is without min, max, mean, std aggregation of features
-    X_samples=NewData[NewData['run_id'].isin(ChosenRuns)].copy()
+    X_samples=NewData[NewData['run_id'].isin(ChosenRuns)]
     feature_cols = [col for col in NewData.columns 
-                if col not in ['run_id', 'Frame', 'total_separation_frame']]
+                if col not in ['run_id', 'Frame']]
     X=X_samples[feature_cols]
     target_df = unbindingTime.rename('unzip_time_ns').reset_index()
     merged_data = pd.merge(X_samples, target_df, on='run_id', how='inner')
     Y= merged_data[merged_data['run_id'].isin(ChosenRuns)]['unzip_time_ns']
     return X, Y
+
+def train_rfr_on_raw_features_no_aggregation(
+    feature_df_raw: pd.DataFrame,
+    unzip_times: pd.Series,           # index = run_id, values = unzip_time_ns
+    startCutoff: float = 1.0,
+    timeframe_fraction: float = 0.8,  # use first XX% of frames until total separation
+    random_state: int = 42,
+    model_save_path: str = "rf_raw_zipper_model.joblib"
+):
+    """
+    Trains Random Forest Regressor on RAW per-frame features.
+    - 80% of runs → training (all their frames up to cutoff)
+    - 20% of runs → testing (all their frames up to cutoff)
+    - NO aggregation (mean/std/max/min etc.)
+    - Saves best model + metadata
+    """
+    print(f"\n=== Training Random Forest on RAW features (NO aggregation) ===")
+    print(f"Using first {timeframe_fraction*100:.0f}% of frames per run")
+
+    # 1. Filter frames per run up to the cutoff
+    data_list = []
+    
+    for run_id in feature_df_raw['run_id'].unique():
+        group = feature_df_raw[feature_df_raw['run_id'] == run_id].sort_values('Frame').copy()
+        sep_frame = unzip_times.get(run_id, np.nan)
+        
+        if pd.isna(sep_frame) or group.empty:
+            continue
+            
+        start_cutoff = int(sep_frame * startCutoff)
+        end_cutoff = int(sep_frame * timeframe_fraction)
+        if start_cutoff >= end_cutoff:
+            start_cutoff = 1
+            
+        early_group = group[(group['Frame'] >= start_cutoff) & (group['Frame'] <= end_cutoff)].copy()
+        
+        if early_group.empty:
+            continue
+            
+        early_group['unzip_time_ns'] = unzip_times[run_id]
+        data_list.append(early_group)
+    
+    if not data_list:
+        raise ValueError("No valid data after applying cutoffs.")
+    
+    expanded_df = pd.concat(data_list, ignore_index=True)
+    
+    print(f"Expanded raw dataset: {expanded_df.shape} "
+          f"({expanded_df['run_id'].nunique()} runs total)")
+
+    # 2. Define features and target
+    exclude_cols = ['run_id', 'Frame', 'unzip_time_ns']
+    feature_cols = [col for col in expanded_df.columns if col not in exclude_cols]
+    
+    X = expanded_df[feature_cols]
+    y = expanded_df['unzip_time_ns']
+    groups = expanded_df['run_id']
+
+    # 3. Split at RUN level (80 runs train, 20 runs test)
+    unique_runs = np.unique(groups)
+    train_runs, test_runs = train_test_split(
+        unique_runs,
+        test_size=0.2,
+        random_state=random_state,
+        shuffle=True
+    )
+    
+    train_mask = groups.isin(train_runs)
+    test_mask  = groups.isin(test_runs)
+    
+    X_train = X[train_mask]
+    y_train = y[train_mask]
+    groups_train = groups[train_mask]
+    
+    X_test = X[test_mask]
+    y_test = y[test_mask]
+    
+    print(f"Training runs : {len(train_runs)}")
+    print(f"Testing runs  : {len(test_runs)}")
+    print(f"X_train shape (raw frames): {X_train.shape}")
+    print(f"X_test shape  (raw frames): {X_test.shape}")
+    return X_train, y_train, X_test, y_test, groups_train
+    
+def plot_pca_with_best_model(
+    X_feat: pd.DataFrame,           # Must contain 'run_id' column
+    y_true: pd.Series,         # true unzip_time_ns
+    best_model,                # your trained RandomForestRegressor
+    Name: str = "Zipper_RF",
+    percentage: float = 100,
+    FigPath: str = "./figures",
+    top_n_features: int = 12
+):
+    """
+    2D PCA scatter of your high-dimensional zipper data + Best Model view
+    """
+    os.makedirs(FigPath, exist_ok=True)
+    
+    y_pred = best_model.predict(X_feat)
+    # Prepare features for PCA (remove run_id)
+    feature_names = X_feat.columns.tolist()
+
+    # ====================== PCA ======================
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X_feat)
+    
+    pca = PCA(n_components=2, random_state=42)
+    X_pca = pca.fit_transform(X_scaled)
+    
+    explained = pca.explained_variance_ratio_.sum() * 100
+
+    # ====================== Create Figure (2 panels) ======================
+    fig, axes = plt.subplots(1, 2, figsize=(15, 7))
+
+    # LEFT: Data colored by TRUE unbinding time
+    scatter1 = axes[0].scatter(
+        X_pca[:, 0], X_pca[:, 1],
+        c=y_true,
+        cmap='viridis',
+        alpha=0.85,
+        edgecolors='black',
+        s=60
+    )
+    axes[0].set_xlabel(f'PC1 ({pca.explained_variance_ratio_[0]*100:.1f}% var)')
+    axes[0].set_ylabel(f'PC2 ({pca.explained_variance_ratio_[1]*100:.1f}% var)')
+    axes[0].set_title('PCA of Zipper Features\nColored by True Unbinding Time')
+    plt.colorbar(scatter1, ax=axes[0], label='True Unbinding Time (ns)')
+    axes[0].grid(True, alpha=0.3)
+
+    # RIGHT: Data colored by PREDICTED unbinding time (this shows how the model "sees" the data)
+    scatter2 = axes[1].scatter(
+        X_pca[:, 0], X_pca[:, 1],
+        c=y_pred,
+        cmap='viridis',
+        alpha=0.85,
+        edgecolors='black',
+        s=60
+    )
+    axes[1].set_xlabel(f'PC1 ({pca.explained_variance_ratio_[0]*100:.1f}% var)')
+    axes[1].set_ylabel(f'PC2 ({pca.explained_variance_ratio_[1]*100:.1f}% var)')
+    axes[1].set_title('PCA of Zipper Features\nColored by Model Prediction')
+    plt.colorbar(scatter2, ax=axes[1], label='Predicted Unbinding Time (ns)')
+    axes[1].grid(True, alpha=0.3)
+
+    plt.suptitle(f'{Name} - PCA Visualization of High-Dimensional Data\n'
+                 f'({percentage}% frames used | {explained:.1f}% variance explained by PC1+PC2)', 
+                 fontsize=14, fontweight='bold')
+    
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    
+    save_path = os.path.join(FigPath, f'{Name}_PCA_Data_and_BestModel_{percentage}percent.png')
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.show()
+
+    print(f"PCA plot saved: {save_path}")
+    print(f"First two principal components explain {explained:.1f}% of total variance.")
+
+    # Show what the best model thinks is important
+    if best_model is not None:
+        importances = pd.Series(best_model.feature_importances_, index=feature_names)
+        top_features = importances.sort_values(ascending=False).head(top_n_features)
+        
+        print(f"\nTop {top_n_features} features learned by the Best Model:")
+        for feat, score in top_features.items():
+            print(f"  {score:.4f}  →  {feat}")
+
+    return save_path
 
 def main(AllPath, modelPath, Name, SavePlotAdress):
     # All the features in our study
@@ -3416,90 +3801,89 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     for col in DataWithFeaturesPerBasePair.columns:
         if DataWithFeaturesPerBasePair[col].isnull().any():
             DataWithFeaturesPerBasePair.drop(columns=col, inplace=True)
-    printingColumns=DataWithFeaturesPerBasePair.loc[:, DataWithFeaturesPerBasePair.columns.str.contains('G10C11',case=False)]
+    #printingColumns=DataWithFeaturesPerBasePair.loc[:, DataWithFeaturesPerBasePair.columns.str.contains('G10C11',case=False)]
     # print(f'printingColumns:\n {printingColumns}')
     
     NewColFeatures=[f'{i}_{j}' for i in FeaturesList for j in BasePairs_DNA_RNA_Formet]
-    AllColms=['Frame', 'run_id']+ NewColFeatures
-    Featres_and_runID=['Frame']+ NewColFeatures
+    #AllColms=['Frame', 'run_id']+ NewColFeatures
+    #Featres_and_runID=['Frame']+ NewColFeatures
     
     # Impute data
     NewData=DataWithFeaturesPerBasePair
-    
+    # print(f'Data:\n {NewData}')
     #................ Dividing data into training and testing
     # Prepare data for training the model, making mean, std, min, max for each feature
     allRuns= NewData['run_id'].unique()
 
-    #Preparing for training and testing sets
-    trainSize = 0.9
+    trainSize = 0.8
     testSize = 1 - trainSize
     if trainSize+testSize !=1:
         raise ValueError("Train and Test sizes are Wrong!!!!")
-    random_state= 42
         
-    trainRuns, testRuns = train_test_split(
-        allRuns, 
-        train_size=trainSize,
-        test_size=testSize, 
-        random_state=random_state
-    )
+    trainRuns=[]
+    testRuns=[]
+    random_state= 43
+    FirstAggregate_thenbTrainTest=False
 
-    #X_Train_, Y_Train, train_runID = prepare_AggregatedSequence_data_for_rfr(NewData, unbindingTime, trainRuns)# for all runs
-    # X_Test, Y_Test, test_runID= prepare_AggregatedSequence_data_for_rfr(NewData, unbindingTime, testRuns)  # for all runs
-    _, _, test_runID= prepare_AggregatedSequence_data_for_rfr(NewData, unbindingTime, testRuns)
-    X_Train, Y_Train=prepare_Sequence_data_for_rfr(NewData, unbindingTime, trainRuns)
-    X_Test, Y_Test=prepare_Sequence_data_for_rfr(NewData, unbindingTime, testRuns)
-    #test_runID=testRuns
-    train_runID=trainRuns
-    print(f'test_runID:\n{test_runID}')
-    print(f'testRuns:\n{testRuns}')
     # ............ Prepare for training
     ModelFileName='RF_CV_6Features_new.mkl'
+    startCutOff=0.20
+    early_grid = np.arange(1.0, 1.01, 0.25) # taking 25%, 50%, 75%, 100% of frames (0.25, 1.01, 0.25) 
+    AllR2=[]
+    
+    AggregatedFeatures=True
 
-    TrainingOnAllFramesModel=False
-    if TrainingOnAllFramesModel==True:
-        BestModel, BestMetrics = train_RFRegressorModel(unbindingTime, SavePlotAdress, ModelFileName, X_Train, Y_Train, random_state )
-        # Evaluation on the untouched Test Set
-        print("\nFinal Evaluation on Test Set...")
-        y_pred_test = BestModel.predict(X_Test)
-        final_mse = mean_squared_error(Y_Test, y_pred_test)
-        final_r2 = BestModel.score(X_Test, Y_Test)
-        print(f"  Test Set R2: {final_r2:.4f}")
-        print(f"  Test Set Mean Squared Error (MSE): {final_mse:.2f} ns^2")
-        print('.'*70)
-        print(f'BestMetrics:\n {BestMetrics}')          
+    for pct in early_grid:
+        print(f'----------------{pct*100}% of frames ----------------')
+        if FirstAggregate_thenbTrainTest==True:
+            merged_data = prepare_AggregatedSequence_data_for_rfr_ForAllData(NewData, unbindingTime, allRuns, startCutOff, pct)# for all runs
+            X_Train, Y_Train, trainRuns, X_Test, Y_Test, testRuns = split_aggregated_data(
+                merged_data, 
+                test_size=testSize, 
+                random_state=42
+            )
+        else:
+            trainRuns, testRuns = train_test_split(
+                allRuns, 
+                train_size=trainSize,
+                test_size=testSize, 
+                random_state=random_state)
+            if AggregatedFeatures==True:
+                X_Train, Y_Train, trainRuns= prepare_AggregatedSequence_data_for_rfr(NewData, unbindingTime, trainRuns, startCutOff, pct)
+                X_Test, Y_Test, testRuns = prepare_AggregatedSequence_data_for_rfr(NewData, unbindingTime, testRuns, startCutOff, pct) 
+            else:
+                X_Train, Y_Train, X_Test, Y_Test, group_train =train_rfr_on_raw_features_no_aggregation(NewData, unbindingTime, startCutOff, pct)
+                # X_Train, Y_Train = prepare_Sequence_data_for_rfr(NewData, unbindingTime, trainRuns)
+                # X_Test, Y_Test = prepare_Sequence_data_for_rfr(NewData, unbindingTime, testRuns)
+                
+        partName=f"RF_CV_6Features_{pct}.mkl"
+        print(f'Model Name: {partName}')
+        if X_Train.empty or Y_Train.empty or X_Test.empty or Y_Test.empty:
+            raise ValueError("X is an empty DataFrame")
+        BestModel, BestMetrics = train_RFRegressorModel(unbindingTime, SavePlotAdress, ModelFileName, X_Train, Y_Train, trainRuns,  random_state )
 
-    TrainingOnPartialFramesModel=False
-    if TrainingOnPartialFramesModel==True:
-        early_grid = [1.0] #np.arange(0.25, 1.01, 0.25) # taking 25%, 50%, 75% and 100% of frames (0.25, 1.01, 0.25) 
-        for pct in early_grid:
-            X_tr, Y_tr, train_runID= prepare_AggregatedSequence_data_for_rfr(NewData, unbindingTime, trainRuns, pct)
-            X_Te, Y_Te, test_runID= prepare_AggregatedSequence_data_for_rfr(NewData, unbindingTime, testRuns, pct)  
-            
-            partName=f"RF_CV_6Features_{pct}.mkl"
-            print(f'partName: {partName}')
-            BestModel, BestMetrics_ = train_RFRegressorModel(unbindingTime, SavePlotAdress, ModelFileName, X_tr, Y_tr,  random_state )
-            # Evaluation on the Test Set
-            print("\nFinal Evaluation on Test Set...")
-            y_predTest = BestModel.predict(X_Te)
-            final_mse_ = mean_squared_error(Y_Te, y_predTest)
-            final_r2_ = BestModel.score(X_Te, Y_Te)
-            print(f"  Test Set R2: {final_r2_:.4f}")
-            print(f"  Test Set Mean Squared Error (MSE): {final_mse_:.2f} ns^2")
-            print('.'*70)
-            print(f'BestMetrics:\n {BestMetrics_}')      
-            
-            # # modelPath=os.path.join(modelPath, ModelFileName)
-            # # if Path(modelPath).exists():
-            # #     loaded_model = joblib.load(modelPath)
-            # #     print(f"Loadeding {ModelFileName} model ...")
-            # # else:
-            # #     print(f"File not found: {modelPath}")
-            # EvaluationSet="Train"
-            # results = evaluate_model_on_new_data(Name,EvaluationSet, SavePlotAdress,  BestModel, X_tr, Y_tr, train_runID, unbindingTime, NewColFeatures ) 
-            # EvaluationSet="Test"
-            # results = evaluate_model_on_new_data(Name,EvaluationSet, SavePlotAdress,  BestModel, X_Te, Y_Te, test_runID, unbindingTime, NewColFeatures ) 
-            
+        print(f"=== FINAL PERFORMANCE for {pct*100}% frames ===")
+        print(f"Train R²  : {BestModel.score(X_Train, Y_Train):.4f}")
+        print(f"Test  R²  : {BestModel.score(X_Test, Y_Test):.4f}")
+        print(f"Train MAE : {mean_absolute_error(Y_Train, BestModel.predict(X_Train)):.2f}")
+        print(f"Test  MAE : {mean_absolute_error(Y_Test, BestModel.predict(X_Test)):.2f}")
+        
+        
+        evaluate_model_on_train_test_data(Name, SavePlotAdress,  BestModel, X_Train, Y_Train, trainRuns, X_Test,Y_Test,  unbindingTime, NewColFeatures, pct) 
+        # EvaluationSet="Test"
+        # results = evaluate_model_on_new_data(Name,EvaluationSet, SavePlotAdress,  BestModel, X_Test, Y_Test, testRuns, unbindingTime, NewColFeatures, pct) 
+        #AllR2.append(round(r2_score(results['y_true'], results['y_pred']),2))
+        print(f'Percentage of frames: {early_grid}') 
+        
+        # Call the PCA + Best Model plot
+        plot_pca_with_best_model(X_Test,Y_Test, BestModel,
+            Name="Zipper_RF_UnbindingTime",
+            percentage=pct,              # or 75, 50, 25 if you want
+            FigPath="./figures",
+            top_n_features=12
+        )
+
+    print(f'R² for all test runs for start of {startCutOff*100}% : {AllR2}')    
     pd.set_option('display.max_columns', None)
     
 
@@ -3513,7 +3897,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
 
     #---- Load the EXACT model ----
     loaded_model=True
-    if (loaded_model is not None):
+    if (loaded_model):
         modelPath=os.path.join(modelPath, ModelFileName)
         print(f'Model Path is {modelPath}')
         if Path(modelPath).exists():
@@ -3522,7 +3906,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
         else:
             print(f"File not found: {modelPath}")
         
-    fianl_results=True
+    fianl_results=False
     if fianl_results==True :
         #predict_total_separation(NewData, loaded_model, unbindingTime, SavePlotAdress, Name)
         #plot_Mean_SD_all_windows(RowData, SavePlotAdress, Name, feature_name='hbond', n=10)
@@ -3532,13 +3916,15 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     #                                          1.01, extra_step)]
     # # %%
     #     for pct in np.concatenate(refine_each_proportion_even_smaller1):
-        results = evaluate_model_on_new_data(Name, 'Test', SavePlotAdress, loaded_model, X_Test, Y_Test, test_runID, unbindingTime, NewColFeatures) 
+        evaluate_model_on_new_data(Name, 'Train', SavePlotAdress, loaded_model, X_Train, Y_Train, trainRuns, unbindingTime, NewColFeatures) 
+        evaluate_model_on_new_data(Name, 'Test', SavePlotAdress, loaded_model, X_Test, Y_Test, testRuns, unbindingTime, NewColFeatures) 
+
         #plot_combined_feature_importance_custom_stack(loaded_model,FeaturesList, Name, SavePlotAdress)
 
 
     PlotPerformanceOfModel= False
     if PlotPerformanceOfModel==True:
-        results = evaluate_model_on_new_data(Name,'Test',SavePlotAdress, loaded_model, X_Test, Y_Test,test_runID,unbindingTime, NewColFeatures ) 
+        results = evaluate_model_on_new_data(Name,'Test',SavePlotAdress, loaded_model, X_Test, Y_Test, testRuns,unbindingTime, NewColFeatures ) 
         #plot_feature_importances(loaded_model) # this is for all 6(features)*4(min, max, std, mean)*10(basepairs) features
         #plot_aggregated_feature_importance(loaded_model)# this is for only base pairs, sum of all features for each base pair
         #plot_aggregated_feature_importance_shiftedColor(loaded_model,FeaturesList)
