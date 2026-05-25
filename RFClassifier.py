@@ -3743,6 +3743,37 @@ def get_true_early_signal_frame(run_df, hbond_cols):
             first_permanent[col] = frames[nonzero_idx[-1] + 1]
 
     return min(first_permanent.values()), first_permanent
+def sort_hbond_cols_by_chain(hbond_cols):
+    expected_order = {
+        f"hbond_{pair}": idx
+        for idx, pair in enumerate(BasePairs_DNA_RNA_Formet)
+    }
+
+    def fallback_position(col):
+        match = re.search(r'hbond_[A-Za-z]+(\d+)[A-Za-z]+(\d+)', col)
+        if match:
+            return int(match.group(1))
+        return 9999
+
+    return sorted(
+        hbond_cols,
+        key=lambda col: (expected_order.get(col, 9999), fallback_position(col), col)
+    )
+
+
+def make_frame_edges(frames):
+    frames = np.asarray(frames, dtype=float)
+
+    if len(frames) == 1:
+        return np.array([frames[0] - 0.5, frames[0] + 0.5])
+
+    mids = (frames[:-1] + frames[1:]) / 2
+    first = frames[0] - (mids[0] - frames[0])
+    last = frames[-1] + (frames[-1] - mids[-1])
+
+    return np.r_[first, mids, last]
+
+
 def plot_early_separation_illustration(
     NewData,
     run_id,
@@ -3751,6 +3782,8 @@ def plot_early_separation_illustration(
     SavePlotAdress=None,
     name="Early separation illustration"
 ):
+    from matplotlib.colors import ListedColormap, BoundaryNorm
+
     run_df = (
         NewData[NewData['run_id'] == run_id]
         .sort_values('Frame')
@@ -3758,6 +3791,7 @@ def plot_early_separation_illustration(
     )
 
     hbond_cols = [c for c in run_df.columns if c.startswith('hbond_')]
+    hbond_cols = sort_hbond_cols_by_chain(hbond_cols)
 
     if len(hbond_cols) == 0:
         raise ValueError("No hbond columns found. Expected columns like hbond_G1C20.")
@@ -3769,68 +3803,91 @@ def plot_early_separation_illustration(
     bonded_matrix = (run_df[hbond_cols].fillna(0).values > 0).astype(int)
     total_hbonds = run_df[hbond_cols].fillna(0).sum(axis=1)
 
-    fig, axes = plt.subplots(
-        2, 1,
-        figsize=(13, 8),
-        sharex=True,
-        gridspec_kw={'height_ratios': [2.2, 1]}
+    fig = plt.figure(figsize=(13, 8), constrained_layout=True)
+
+    gs = fig.add_gridspec(
+        2, 2,
+        width_ratios=[1, 0.035],
+        height_ratios=[2.2, 1]
     )
 
-    ax = axes[0]
+    ax = fig.add_subplot(gs[0, 0])
+    ax2 = fig.add_subplot(gs[1, 0], sharex=ax)
+    cax = fig.add_subplot(gs[0, 1])
+    fig.add_subplot(gs[1, 1]).axis("off")
 
-    sns.heatmap(
+    cmap = ListedColormap(["#d73027", "#1a9850"])
+    norm = BoundaryNorm([-0.5, 0.5, 1.5], cmap.N)
+
+    x_edges = make_frame_edges(frames)
+    y_edges = np.arange(len(hbond_cols) + 1)
+
+    mesh = ax.pcolormesh(
+        x_edges,
+        y_edges,
         bonded_matrix.T,
-        cmap=sns.color_palette(["#d73027", "#1a9850"], as_cmap=True),
-        cbar_kws={'label': 'Bonded state'},
-        ax=ax
+        cmap=cmap,
+        norm=norm,
+        shading='flat'
     )
 
-    tick_positions = np.linspace(0, len(frames) - 1, 8).astype(int)
-    ax.set_xticks(tick_positions)
-    ax.set_xticklabels(frames[tick_positions].astype(int), rotation=0)
+    ax.invert_yaxis()
+
+    cbar = fig.colorbar(mesh, cax=cax)
+    cbar.set_ticks([0, 1])
+    cbar.set_ticklabels(["Disconnected", "Bonded"])
+    cbar.set_label("Bonded state")
 
     ax.set_yticks(np.arange(len(hbond_cols)) + 0.5)
     ax.set_yticklabels([c.replace('hbond_', '') for c in hbond_cols], rotation=0)
 
-    ax.set_ylabel("Base pair")
-    ax.set_title(f"{name} | Run {run_id}")
-
-    def frame_to_x(frame):
-        return np.searchsorted(frames, frame)
-
-    true_x = frame_to_x(true_early_frame)
-    sep_x = frame_to_x(sep_frame)
-
-    ax.axvline(true_x, color='blue', linestyle='--', linewidth=2,
-               label=f"True early signal: {true_early_frame:.0f}")
+    ax.axvline(
+        true_early_frame,
+        color='blue',
+        linestyle='--',
+        linewidth=2,
+        label=f"True early signal: {true_early_frame:.0f}"
+    )
 
     if predicted_early_frame is not None:
-        pred_x = frame_to_x(predicted_early_frame)
-        ax.axvline(pred_x, color='purple', linestyle='-.', linewidth=2,
-                   label=f"Predicted early signal: {predicted_early_frame:.0f}")
+        ax.axvline(
+            predicted_early_frame,
+            color='purple',
+            linestyle='-.',
+            linewidth=2,
+            label=f"Predicted early signal: {predicted_early_frame:.0f}"
+        )
 
-    ax.axvline(sep_x, color='black', linestyle=':', linewidth=2.5,
-               label=f"Total separation: {sep_frame:.0f}")
+    ax.axvline(
+        sep_frame,
+        color='black',
+        linestyle=':',
+        linewidth=2.5,
+        label=f"Total separation: {sep_frame:.0f}"
+    )
 
-    ax.axvspan(true_x, sep_x, color='gold', alpha=0.18)
+    ax.axvspan(true_early_frame, sep_frame, color='gold', alpha=0.18)
 
+    ax.set_ylabel("Base pair")
+    ax.set_title(f"{name} | Run {run_id}")
     ax.legend(loc='upper right', frameon=True)
 
-    ax2 = axes[1]
+
     ax2.plot(frames, total_hbonds, color='darkslategray', linewidth=2)
 
     ax2.axvline(true_early_frame, color='blue', linestyle='--', linewidth=2)
+
     if predicted_early_frame is not None:
         ax2.axvline(predicted_early_frame, color='purple', linestyle='-.', linewidth=2)
-    ax2.axvline(sep_frame, color='black', linestyle=':', linewidth=2.5)
 
+    ax2.axvline(sep_frame, color='black', linestyle=':', linewidth=2.5)
     ax2.axvspan(true_early_frame, sep_frame, color='gold', alpha=0.18)
 
     ax2.set_xlabel("Frame")
     ax2.set_ylabel("Total hbond count")
     ax2.grid(True, alpha=0.3)
 
-    plt.tight_layout()
+    ax2.set_xlim(frames.min(), frames.max())
 
     if SavePlotAdress is not None:
         file_path = os.path.join(
