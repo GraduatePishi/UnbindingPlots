@@ -1,0 +1,4843 @@
+# -*- coding: utf-8 -*-
+"""
+Created on Tue May 12 15:34:47 2026
+
+@author: tavara
+"""
+
+# -*- coding: utf-8 -*-
+"""
+Created on Mon Nov 10 11:38:07 2025
+
+@author: tavara
+"""
+import pandas as pd
+import seaborn as sns
+import matplotlib.pyplot as plt
+import glob
+import os
+import numpy as np
+from scipy.stats import ks_2samp, mode, wasserstein_distance, spearmanr   
+from scipy.cluster.hierarchy import linkage
+from sklearn.ensemble import RandomForestClassifier,RandomForestRegressor, ExtraTreesRegressor
+from sklearn.multioutput import MultiOutputRegressor, MultiOutputClassifier
+from sklearn.model_selection import train_test_split,GridSearchCV, GroupKFold,KFold, RandomizedSearchCV
+from sklearn.metrics import (mean_squared_error,mean_absolute_error, accuracy_score, precision_score, recall_score, 
+                             f1_score, roc_auc_score,classification_report, r2_score, ConfusionMatrixDisplay, confusion_matrix)
+from sklearn.inspection import permutation_importance
+import re
+from functools import reduce
+import os
+import joblib
+from datetime import datetime
+
+
+DNA=["G", "C", "T" ,"A" ,"T", "A", "A", "T" ,"G", "G"]
+RNA=["C", "G", "A" ,"U" ,"A", "U", "U", "A" ,"C", "C"] 
+firstStrip=[i for i in range(1,11)]
+BasePairs_DNA_RNA_Formet=[firstDNA+ str(i)+ secondRNA + str(21-i) for firstDNA, i, secondRNA in zip(DNA, firstStrip, RNA)] 
+TitleFontSize=20
+axisFontSize=14
+
+
+def load_hbond_data(hbond_path, featureName):
+    # List all subfolders in data_path
+    print(f'Loading feature {featureName} (feature1) ...')
+    folders = [f for f in os.listdir(hbond_path) if os.path.isdir(os.path.join(hbond_path, f))]
+    all_data = []
+    
+    # Extract run folders and their IDs using regex
+    run_folders = []
+    for f in folders:
+        match = re.search(r'replica(\d+)', f)
+        if match:
+            run_id = int(match.group(1))
+            run_folders.append((run_id, os.path.join(hbond_path, f)))
+
+    run_folders.sort(key=lambda x: x[0])
+    if not run_folders:
+        raise ValueError(f"No run folders found in {hbond_path}")
+    run_length=[]    
+    for run_id, folder in run_folders:
+        run_data = []
+        for pair_idx, basePair in enumerate(BasePairs_DNA_RNA_Formet):
+            pattern=f"hbond_{basePair}.dat"
+            file = os.path.join(folder,pattern )
+            if os.path.exists(file):
+                try:
+                        df = pd.read_csv(file, sep=r'\s+', skiprows=1, names=['Frame', featureName])
+                        #print(f"Successfully reading replica {run_id} and {pattern}") 
+                        df['run_id'] = int(run_id)
+                        df['pair'] = f"{basePair}"
+                        df['pair_idx'] = pair_idx+1
+                        run_data.append(df)
+                except Exception as e:
+                        print(f"Error reading {file}: {e}")
+                        continue
+            else:
+                print(f"File not found: {file}")  
+        
+        if not run_data:
+            print(f"No valid data files found in {folder}")
+            continue
+
+        run_df = pd.concat(run_data, ignore_index=True)
+        run_df[featureName] = pd.to_numeric(run_df[featureName], errors='coerce')
+
+        # Check consistency across pairs (optional but good practice)
+        frame_count = len(run_data[0])
+        run_length.append((int(run_id),frame_count))
+        consistent = all(len(d) == frame_count for d in run_data)
+        if not consistent:
+            print(f"Warning: Inconsistent frame counts across pairs in run {run_id}")
+        #print(f"Run {run_id}: {frame_count} frames")
+        all_data.append(run_df)
+    
+    if not all_data:
+        raise ValueError("No valid data loaded from any run")
+
+    full_data = pd.concat(all_data, ignore_index=True)
+    desired_order = ['Frame', 'run_id', 'pair', 'hbond']
+
+    return full_data[desired_order], run_length
+
+# load opening degree and other features 
+def load_Feature(FeaturPath, FeatureName, separationFrames,feature_id):
+    Allfeatures = []
+    print(f'Loading feature {FeatureName} (feature{feature_id+2})...')
+    run_files = glob.glob(os.path.join(FeaturPath, "*_replica*.ser"))
+    # print(f'run_files: {run_files}')
+    # print(f'length: {len(run_files)}')
+    run_files_sorted =  sorted(run_files, key=lambda x: int(re.search(r'_replica(\d+)', x).group(1)))
+    all_runs=[]
+
+    if not run_files_sorted:
+        raise ValueError(f"No OpeningDegree files found in {FeaturPath} matching *_replica*.ser")
+
+    for file_name in run_files_sorted:
+        run_id = file_name.split('_replica')[1].split('.ser')[0]  # Extracts "1" from "replica1"
+        try:
+            df = pd.read_csv(file_name, sep=r'\s+', names=['Frame'] + BasePairs_DNA_RNA_Formet)
+            df['run_id'] =int( run_id)
+            # Infer run length from file rows
+            cut_row=separationFrames.iloc[int(run_id)-1]
+            df_cut=df[df['Frame']<= cut_row]
+            length = df_cut.shape[0]
+            temp_length=df.shape[0]
+            if cut_row >temp_length:
+                raise ValueError("Cut value is larger than Original!")
+            #print(f'Feature {FeatureName} for run {run_id}, cut_row: {cut_row}, orig: {temp_length} ')
+            all_runs.append((int(run_id), length))
+            #print(f"length for {run_id}: {length}")  # Debug: Show inferred length
+            # Melt the DataFrame to long format for each Base pair
+            df_melted = pd.melt(df_cut, id_vars=['Frame', 'run_id'], var_name='pair', value_name=FeatureName)
+            Allfeatures.append(df_melted)
+        except Exception as e:
+            print(f"Error reading {file_name}: {e}")
+            continue
+    
+    if not Allfeatures:
+        raise ValueError("No opening data loaded")
+
+    Feature = pd.concat(Allfeatures, ignore_index=True)
+    Feature[FeatureName] = pd.to_numeric(Feature[FeatureName], errors='coerce')
+    desired_order = ['Frame', 'run_id', 'pair', FeatureName]
+    return Feature[desired_order], all_runs    
+
+# ----------  Total-separation label ----------
+def separation_single_run(run):
+    broken = run.groupby('Frame')['hbond'].apply(lambda x: (x == 0).all())
+    return broken.idxmax() if broken.any() else run['Frame'].max() 
+
+def total_sep_frame(data):
+    total_sep= data.groupby('run_id', group_keys=False).apply(separation_single_run, include_groups=False)
+    total_sep.name='unbiningFrame'
+    return total_sep
+
+
+def trim_hbond_with_separation(df, separation_times):
+    """
+    Trims the hbond data DataFrame to only include rows up to the separation time for each run.
+    
+    Parameters:
+    - df (pd.DataFrame): The hbond data with columns including 'time', 'run_id', and others.
+    - separation_times (pd.Series): Series indexed by 'run_id' with separation time values.
+    
+    Returns:
+    - pd.DataFrame: Trimmed DataFrame.
+    """
+    # Ensure separation_times is indexed by run_id
+    if not separation_times.index.name == 'run_id':
+        separation_times = separation_times.set_axis('run_id')
+    
+    # Create a list to hold trimmed groups
+    trimmed_groups = []
+    
+    # Group by 'run_id' and trim each group
+    for run_id, group in df.groupby('run_id'):
+        if run_id in separation_times.index:
+            sep_time = separation_times.at[run_id]
+            trimmed_group = group[group['Frame'] <= sep_time]
+            trimmed_groups.append(trimmed_group)
+        else:
+            print(f"Warning: No separation time for run_id {run_id}. Skipping...")
+    
+    # Concatenate trimmed groups
+    if trimmed_groups:
+        trimmed_df = pd.concat(trimmed_groups, ignore_index=True)
+        return trimmed_df
+    else:
+        print("No data after trimming.")
+        return pd.DataFrame()
+############# Reading other features than hbond           
+def load_allFeatures_data(AllPAths, FeaturesList):
+    CommonCols=['Frame', 'run_id', 'pair']
+    #Load hbond feature without considering removing extra rows after unbinding
+    hbondUnclean, hbond_length = load_hbond_data(AllPAths[0],FeaturesList[0])
+    
+    #Calculating the first frame(time) for each replica when unbinding occurs
+    seperation_frames=total_sep_frame(hbondUnclean)
+    # print(f'seperation_frames:\n{seperation_frames}, length: {len(seperation_frames)}')
+    #print(f'seperationLength: {seperation_frames.sum()}')
+    hbondCleaned=trim_hbond_with_separation(hbondUnclean,seperation_frames )
+    
+    #Reading other features
+    dfs=[load_Feature(i,k,seperation_frames,j )[0] for i, (j, k) in zip(AllPAths[1:], enumerate(FeaturesList[1:]))]
+    # combining hbond with other feature, since hbond has different style of file therefore different reading function
+    dfs=[hbondCleaned]+dfs
+    
+    # Merging data with desired column format
+    MergedData = reduce(
+        lambda left, right: pd.merge(left, right, on=CommonCols, how='outer'),
+        dfs
+    )
+    
+    #.................. This is just chech test
+    CheckingData=False
+    if CheckingData:
+        max_frames= hbondCleaned.groupby('run_id')['Frame'].max().reset_index() 
+        max_frames.columns = ['run_id', 'max_frame']
+        hbondClean_length = list(max_frames.itertuples(index=False, name=None))
+    
+        dfs_lengths=[load_Feature(i,k,seperation_frames,j)[1] for i,(j,k) in zip(AllPAths[1:], enumerate(FeaturesList[1:]))]
+        dfs_lengths=[hbondClean_length]+dfs_lengths
+        
+        def diff(a, b):
+            return [(i, a[i], b[i]) for i in range(min(len(a), len(b))) if a[i] != b[i]]
+        for i in range(1, len(dfs_lengths)):
+            if dfs_lengths[i] != dfs_lengths[0]:
+                print(f"\nDifferences between hbond and feature {i}:")
+                print(diff(dfs_lengths[0], dfs_lengths[i]))
+            
+    #.................. 
+
+    return MergedData, seperation_frames
+
+def pivot_to_wide(df, Columns):
+    """
+    Pivots the long-format DataFrame to wide format, with features per tooth-pair.
+    
+    Parameters:
+    - df (pd.DataFrame): Input in long format with columns ['Frame', 'run_id', 'tooth-pair', 'feature1', ..., 'feature10'].
+    
+    Returns:
+    - pd.DataFrame: Wide-format DataFrame with columns like 'feature1_1-20', 'feature1_2-19', etc.
+    """
+
+    pairs = sorted(df['pair'].unique())
+    if len(pairs) != 10:
+        raise ValueError(f"Expected 10 pairs, found {len(pairs)}")
+    
+    # Pivot each feature separately
+    pivot_dfs = []
+    for feat in [f'{i}' for i in Columns]:
+        pivot_df = df.pivot(index=['run_id', 'Frame'], columns='pair', values=feat)
+        pivot_df.columns = [f'{feat}_{pair}' for pair in pairs]
+        pivot_dfs.append(pivot_df)
+    
+    # Concatenate and reset index
+    wide_df = pd.concat(pivot_dfs, axis=1).reset_index()
+    
+    return wide_df
+
+def prepare_initiator_data_for_classifier(
+    feature_df_raw: pd.DataFrame,
+    unzip_times: pd.Series,
+    PickedRuns,
+    startCutoff=0.10,
+    timeframe_fraction: float = 1.0,
+    data_label: str = 'data'
+):
+    print(f"\nPreparing initiator-classifier {data_label} data using "
+          f"{startCutoff*100:.0f}-{timeframe_fraction*100:.0f}% frames...")
+
+    feature_cols = [col for col in feature_df_raw.columns if col not in ['run_id', 'Frame']]
+    n_pairs = 10
+    bond_cols = feature_cols[:n_pairs]
+    agg_funcs = ['mean', 'std', 'max', 'min']
+
+    final_agg_cols = [
+        f'{col}_{stat}'
+        for col in feature_cols
+        for stat in agg_funcs
+    ]
+
+    rows = []
+    labels = []
+
+    for run_id in PickedRuns:
+        group = (
+            feature_df_raw[feature_df_raw['run_id'] == run_id]
+            .sort_values('Frame')
+            .reset_index(drop=True)
+        )
+
+        sep_frame = unzip_times.get(run_id, np.nan)
+        if pd.isna(sep_frame) or group.empty:
+            continue
+
+        full_group = group[group['Frame'] <= sep_frame]
+
+        first_permanent = {}
+        for col in bond_cols:
+            bond_series = full_group[col].values
+
+            last_nonzero_idx = -1
+            for idx in range(len(bond_series) - 1, -1, -1):
+                if bond_series[idx] > 0:
+                    last_nonzero_idx = idx
+                    break
+
+            if last_nonzero_idx == -1:
+                first_permanent[col] = full_group['Frame'].iloc[0]
+            elif last_nonzero_idx == len(bond_series) - 1:
+                first_permanent[col] = full_group['Frame'].iloc[-1]
+            else:
+                first_permanent[col] = full_group['Frame'].iloc[last_nonzero_idx + 1]
+
+        initiating_col = min(first_permanent, key=first_permanent.get)
+        initiator_label = bond_cols.index(initiating_col) + 1
+
+        start_cutoff = int(sep_frame * startCutoff)
+        end_cutoff = int(sep_frame * timeframe_fraction)
+
+        if start_cutoff >= end_cutoff:
+            start_cutoff = 1
+
+        early_group = group[
+            (group['Frame'] >= start_cutoff) &
+            (group['Frame'] <= end_cutoff)
+        ]
+
+        if early_group.empty:
+            continue
+
+        agg_df = early_group[feature_cols].agg(agg_funcs)
+        agg_values_flat = agg_df.T.values.flatten()
+
+        row = pd.DataFrame(data=[agg_values_flat], columns=final_agg_cols)
+        row['run_id'] = run_id
+
+        rows.append(row)
+        labels.append({
+            'run_id': run_id,
+            'initiator_pair': initiator_label
+        })
+
+    if not rows:
+        raise ValueError("No valid runs found for initiator classifier.")
+
+    X_df = pd.concat(rows, ignore_index=True)
+    y_df = pd.DataFrame(labels)
+
+    merged = pd.merge(X_df, y_df, on='run_id', how='inner')
+    merged = merged[merged['run_id'].isin(PickedRuns)]
+
+    X = merged.drop(columns=['run_id', 'initiator_pair'])
+    y = merged['initiator_pair'].astype(int)
+    run_ids = merged['run_id'].values
+
+    print(f"Initiator classifier data complete. X shape: {X.shape}, y shape: {y.shape}")
+    print(f"Initiator distribution ({data_label}):")
+    print(y.value_counts().sort_index().to_string())
+
+    return X, y, run_ids
+
+
+def prepare_AggregatedSequence_data_for_regressor(
+    feature_df_raw: pd.DataFrame,
+    unzip_times: pd.Series,
+    PickedRuns,
+    startCutoff=1.0,
+    timeframe_fraction: float = 1.0,
+):
+    print(f"\nPreparing regressor data using {timeframe_fraction*100:.0f}% cutoff frames...")
+    feature_cols = [col for col in feature_df_raw.columns if col not in ['run_id', 'Frame']]
+    final_agg_cols = [f'{col}_{stat}' for col in feature_cols for stat in ['mean', 'std', 'max', 'min']]
+    aggregated_data_list = []
+    run_ids = []
+
+    for run_id in PickedRuns:
+        group = (
+            feature_df_raw[feature_df_raw['run_id'] == run_id]
+            .sort_values('Frame')
+            .reset_index(drop=True)
+        )
+        sep_frame = unzip_times.get(run_id, np.nan)
+        if pd.isna(sep_frame) or group.empty:
+            continue
+
+        start_cutoff = int(sep_frame * startCutoff)
+        end_cutoff = int(sep_frame * timeframe_fraction)
+        if start_cutoff >= end_cutoff:
+            start_cutoff = 1
+
+        early_group = group[(group['Frame'] >= start_cutoff) & (group['Frame'] <= end_cutoff)]
+        if early_group.empty:
+            continue
+
+        agg_df = early_group[feature_cols].agg(['mean', 'std', 'max', 'min'])
+        agg_values_flat = agg_df.T.values.flatten()
+        row = pd.DataFrame(data=[agg_values_flat], columns=final_agg_cols)
+        row['run_id'] = run_id
+        row['unbinding_frame'] = sep_frame
+        aggregated_data_list.append(row)
+        run_ids.append(run_id)
+
+    if not aggregated_data_list:
+        raise ValueError("No valid runs found after applying cutoff and aggregation for regressor.")
+
+    aggregated_df = pd.concat(aggregated_data_list, ignore_index=True)
+    merged_data = aggregated_df[aggregated_df['run_id'].isin(PickedRuns)]
+    X = merged_data.drop(columns=['run_id', 'unbinding_frame'])
+    y = merged_data['unbinding_frame']
+
+    print(f"Regressor data split complete. X shape: {X.shape}, y shape: {y.shape}")
+    return X, y, np.array(run_ids)
+
+
+def predict_total_separation(
+    data,
+    LoadedModel,
+    total_sep,
+    SaveFilePath,
+    name,
+    extra_step: float = 0.01,
+    target_r2: float = 0.7
+):
+    """Scan early fractions and find the best early-frame prediction for total separation."""
+    performance = []
+    early_grid = np.arange(0.25, 1.01, 0.25)
+    refine_each_proportion_even_smaller1 = [
+        early_grid,
+        np.arange(early_grid[-1] + extra_step, 1.01, extra_step)
+    ]
+
+    run_lengths = data.groupby('run_id')['Frame'].max()
+    for pct in np.concatenate(refine_each_proportion_even_smaller1):
+        try:
+            X, y, _ = prepare_AggregatedSequence_data_for_regressor(
+                data,
+                total_sep,
+                data['run_id'].unique(),
+                startCutoff=0.10,
+                timeframe_fraction=pct
+            )
+        except ValueError as e:
+            print(f"Skipping pct={pct:.3f} because no valid runs were found: {e}")
+            continue
+
+        if X is None or X.empty or len(y) == 0:
+            print(f"Skipping pct={pct:.3f} because X/y is empty.")
+            continue
+
+        print(f'............... pct: {pct:.3f}')
+        y_pred = LoadedModel.predict(X)
+
+        r2 = r2_score(y, y_pred)
+        mae = mean_absolute_error(y, y_pred)
+
+        avg_frames = (run_lengths * pct).mean()
+        performance.append((avg_frames, r2, mae))
+
+        if r2 >= target_r2:
+            break
+
+    perf_df = pd.DataFrame(performance, columns=['frames', 'r2_score', 'mae_frames'])
+    if perf_df.empty:
+        print("No data points.")
+        return 0, perf_df
+
+    good = perf_df[perf_df['r2_score'] >= target_r2]
+    if not good.empty:
+        best_row = good.loc[good['mae_frames'].idxmin()]
+        best_frames = best_row['frames']
+        best_r2 = best_row['r2_score']
+        best_mae = best_row['mae_frames']
+
+        print("\nBEST EARLY-FRAME PREDICTION:")
+        print(f"   → {best_frames:,.0f} frames")
+        print(f"     R²  = {best_r2:.3f}")
+        print(f"     MAE = {best_mae:.1f} frames")
+        print(f"     ({best_frames / perf_df['frames'].max() * 100:.1f}% of trajectory)")
+    else:
+        best_row = perf_df.loc[perf_df['r2_score'].idxmax()]
+        best_frames = best_row['frames']
+        best_r2 = best_row['r2_score']
+        best_mae = best_row['mae_frames']
+        print(f"\nR²:{target_r2} never reached. Best available:")
+        print(f"   → {best_frames:,.0f} frames (R² = {best_r2:.3f}, MAE = {best_mae:.1f})")
+        print(f"     ({best_frames / perf_df['frames'].max() * 100:.1f}% of trajectory)")
+
+    WannaPlot = True
+    if WannaPlot:
+        plt.figure(figsize=(9, 5))
+        ax1 = plt.gca()
+
+        line_r2, = ax1.plot(perf_df['frames'], perf_df['r2_score'],
+                            'o-', color='steelblue', label='R²')
+        ax1.set_xlabel('Average Early Frames')
+        ax1.set_ylabel('R²', color='steelblue')
+        ax1.tick_params(axis='y', labelcolor='steelblue')
+        ax1.grid(True, alpha=0.3)
+
+        ax2 = ax1.twinx()
+        line_mae, = ax2.plot(perf_df['frames'], perf_df['mae_frames'],
+                             's--', color='darkorange', label='MAE')
+        ax2.set_ylabel('MAE (frames)', color='darkorange')
+        ax2.tick_params(axis='y', labelcolor='darkorange')
+
+        min_frame_plot = 10
+        if best_frames >= min_frame_plot:
+            ax1.axvline(best_frames, color='green', linestyle=':', linewidth=2,
+                        label=f'Best: {best_frames:,.0f} frames')
+
+        handles1, labels1 = ax1.get_legend_handles_labels()
+        handles2, labels2 = ax2.get_legend_handles_labels()
+        all_handles = handles1 + handles2
+        all_labels = labels1 + labels2
+
+        ax1.legend(handles=all_handles, labels=all_labels,
+                   loc='lower center', bbox_to_anchor=(0.45, 0.1),
+                   frameon=True, fancybox=True, shadow=False,
+                   ncol=1, fontsize='large')
+
+        plt.title(f'{name}: Early-Frame Prediction of Total Separation')
+        plt.xlim(left=min_frame_plot)
+        plt.tight_layout()
+        fileName = f'PredictingEarlyFrameSeparation_using.png'
+        plt.savefig(os.path.join(SaveFilePath, fileName), bbox_inches='tight')
+        plt.show(block=False)
+        plt.pause(0.001)
+
+        print("\n--- Performance per early-frame % ---")
+        print(perf_df.round(3))
+        print("------------------------------------\n")
+
+    return best_frames, perf_df
+
+
+def predict_total_separation_summary(
+    data,
+    LoadedModel,
+    total_sep,
+    SaveFilePath,
+    name,
+    early_grid=None,
+    extra_step: float = 0.01,
+    target_r2: float = 0.7,
+    plot: bool = True
+):
+    """Evaluate total separation predictions across all runs and summarize results."""
+    pct=1.0
+    performance = []
+    run_lengths = data.groupby('run_id')['Frame'].max()
+
+    try:
+        X, y, _ = prepare_AggregatedSequence_data_for_regressor(
+            data,
+            total_sep,
+            data['run_id'].unique(),
+            startCutoff=0.10,
+            timeframe_fraction=pct
+        )
+    except ValueError as e:
+        print(f"Skipping pct={pct:.3f} because no valid runs were found: {e}")
+
+    if X is None or X.empty or len(y) == 0:
+        print(f"Skipping pct={pct:.3f} because the aggregated dataset is empty.")
+
+    y_pred = LoadedModel.predict(X)
+    r2 = r2_score(y, y_pred)
+    mae = mean_absolute_error(y, y_pred)
+    avg_frames = (run_lengths * pct).mean()
+
+    performance.append({
+        'pct': pct * 100,
+        'avg_frames': avg_frames,
+        'r2_score': r2,
+        'mae_frames': mae,
+        'n_runs': len(y)
+    })
+
+    summary_df = pd.DataFrame(performance).sort_values('pct').reset_index(drop=True)
+    if summary_df.empty:
+        print("No total-separation summary data available.")
+        return summary_df, None
+
+    candidates = summary_df[summary_df['r2_score'] >= target_r2]
+    if not candidates.empty:
+        best_row = candidates.loc[candidates['mae_frames'].idxmin()]
+    else:
+        best_row = summary_df.loc[summary_df['r2_score'].idxmax()]
+
+    best_info = best_row.to_dict()
+
+    if plot:
+        fig, ax1 = plt.subplots(figsize=(11, 6))
+        ax1.plot(summary_df['avg_frames'], summary_df['r2_score'], 'o-', color='tab:blue', label='R²')
+        ax1.fill_between(
+            summary_df['avg_frames'],
+            summary_df['r2_score'] - summary_df['r2_score'].std(),
+            summary_df['r2_score'] + summary_df['r2_score'].std(),
+            color='tab:blue', alpha=0.12
+        )
+        ax1.set_xlabel('Average Early Frames')
+        ax1.set_ylabel('R²', color='tab:blue')
+        ax1.tick_params(axis='y', labelcolor='tab:blue')
+        ax1.grid(True, alpha=0.3)
+
+        ax2 = ax1.twinx()
+        ax2.plot(summary_df['avg_frames'], summary_df['mae_frames'], 's--', color='tab:orange', label='MAE')
+        ax2.set_ylabel('MAE (frames)', color='tab:orange')
+        ax2.tick_params(axis='y', labelcolor='tab:orange')
+
+        ax1.axvline(best_info['avg_frames'], color='green', linestyle=':', linewidth=2,
+                    label=f"Best {best_info['pct']:.1f}% (R²={best_info['r2_score']:.3f})")
+
+        handles1, labels1 = ax1.get_legend_handles_labels()
+        handles2, labels2 = ax2.get_legend_handles_labels()
+        ax1.legend(handles1 + handles2, labels1 + labels2, loc='best')
+
+        plt.title(f'{name}: Total Separation Summary Across All Runs')
+        plt.tight_layout()
+
+        plot_file = os.path.join(SaveFilePath, f'{name}_TotalSeparationSummary.png')
+        fig.savefig(plot_file, dpi=300, bbox_inches='tight')
+        plt.close(fig)
+        print(f"Total separation summary plot saved to {plot_file}")
+
+    return summary_df, best_info
+
+def perform_cross_validation_and_tuning_for_RFC(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    run_ids_train,
+    model_path,
+    ModelName,
+    n_folds: int = 5
+):
+    param_grid = {
+        'n_estimators': [200, 400, 600],
+        'max_depth': [None, 6, 10],
+        'max_features': ['sqrt', 'log2'],
+        'min_samples_leaf': [1, 2, 4],
+        'min_samples_split': [2, 4],
+        'bootstrap': [True],
+    }
+
+    rfc = RandomForestClassifier(
+        random_state=42,
+        class_weight='balanced',
+        n_jobs=1
+    )
+
+    cv = GroupKFold(n_splits=n_folds)
+
+    scoring = {
+        'Accuracy': 'accuracy',
+        'F1_Macro': 'f1_macro',
+        'F1_Weighted': 'f1_weighted',
+    }
+
+    RandomIter = 5
+
+    grid_search = RandomizedSearchCV(
+        estimator=rfc,
+        param_distributions=param_grid,
+        n_iter=RandomIter,
+        cv=cv,
+        scoring=scoring,
+        refit='F1_Macro',
+        random_state=42,
+        n_jobs=1,
+        verbose=1,
+        return_train_score=True,
+        error_score='raise'
+    )
+
+    print("Starting RandomizedSearchCV for initiator classifier...")
+    print(f"RandomizedSearchCV: {RandomIter} combinations x {n_folds} folds")
+
+    with joblib.parallel_backend('threading'):
+        grid_search.fit(X_train, y_train, groups=run_ids_train)
+
+    best_model = grid_search.best_estimator_
+    best_params = grid_search.best_params_
+    best_cv_f1 = grid_search.best_score_
+
+    print("\n=== Initiator Classifier Tuning Complete ===")
+    print(f"Best CV F1 Macro: {best_cv_f1:.4f}")
+    print("Best parameters:")
+    for key, value in best_params.items():
+        print(f"  {key:<20}: {value}")
+
+    return best_model, best_params, best_cv_f1
+
+
+def train_RFInitiatorClassifier(ModelPath, ModelName, X_train, y_train, train_runID):
+    return perform_cross_validation_and_tuning_for_RFC(
+        X_train,
+        y_train,
+        train_runID,
+        ModelPath,
+        ModelName,
+        n_folds=5
+    )
+def perform_cross_validation_and_tuning_for_RFR(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    run_ids_train,
+    model_path,
+    ModelName,
+    n_folds: int = 5):
+    param_grid = {
+        'n_estimators': [200, 400, 600],
+        'max_depth': [None,  6, 10],
+        'max_features': ['sqrt', 'log2'],
+        'min_samples_leaf': [2, 4],
+        'min_samples_split': [2, 4],
+        'bootstrap': [True]
+    }
+
+    rfr = RandomForestRegressor(random_state=42, n_jobs=1)
+    cv = GroupKFold(n_splits=n_folds)
+    scoring = {
+        'R2': 'r2',
+        'MAE': 'neg_mean_absolute_error'
+    }
+
+    RandomIter = 5
+    GridSearch = False
+
+    if GridSearch:
+        grid_search = GridSearchCV(
+            estimator=rfr,
+            param_grid=param_grid,
+            cv=cv,
+            scoring=scoring,
+            refit='R2',
+            verbose=3,
+            n_jobs=1
+        )
+        print("Starting GridSearchCV for regressor with GroupKFold ...")
+    else:
+        grid_search = RandomizedSearchCV(
+            estimator=rfr,
+            param_distributions=param_grid,
+            n_iter=RandomIter,
+            cv=cv,
+            scoring=scoring,
+            refit='R2',
+            random_state=42,
+            n_jobs=1,
+            verbose=2,
+            return_train_score=True,
+            error_score='raise',
+            pre_dispatch='2*n_jobs',
+        )
+        print("Starting RandomizedSearchCV for regressor with GroupKFold ...")
+        print(f'RandomizedSearchCV: Searching {RandomIter} random combinations with {n_folds}-fold CV → total {RandomIter * n_folds} fits')
+
+    with joblib.parallel_backend('threading'):
+        grid_search.fit(X_train, y_train, groups=run_ids_train)
+
+    best_model = grid_search.best_estimator_
+    best_params = grid_search.best_params_
+    best_cv_r2 = grid_search.best_score_
+
+    print("\n=== Regressor Tuning Complete ===")
+    print(f"Best CV R2 : {best_cv_r2:.4f}")
+    print("Best parameters:")
+    for key, value in best_params.items():
+        print(f"  {key:<20}: {value}")
+
+    return best_model, best_params, best_cv_r2
+
+
+def train_RFRegressorModel(ModelPath, ModelName, X_train, y_train, train_runID):
+    best_rfr_model, best_params, best_cv_r2 = perform_cross_validation_and_tuning_for_RFR(
+        X_train, y_train, train_runID, ModelPath, ModelName, n_folds=5
+    )
+    return best_rfr_model, best_params, best_cv_r2
+
+def perform_cross_validation_and_tuning_for_sequence(
+    X_train: pd.DataFrame,
+    y_train: np.ndarray,
+    run_ids_train,
+    model_path,
+    ModelName,
+    n_folds: int = 5):
+
+    param_grid = {
+        'estimator__n_estimators': [500, 1000],
+        'estimator__max_depth': [None, 6, 10],
+        'estimator__max_features': ['sqrt', 'log2'],
+        'estimator__min_samples_leaf': [2, 4],
+        'estimator__min_samples_split': [2, 4, 5],
+        'estimator__bootstrap': [True]
+    }
+
+    mor = MultiOutputRegressor(RandomForestRegressor(random_state=42, n_jobs=1), n_jobs=1)
+    cv = GroupKFold(n_splits=n_folds)
+    scoring = {
+        'R2': 'r2',
+        'MAE': 'neg_mean_absolute_error'
+    }
+
+    RandomIter = 5  # fewer for multioutput
+    GridSearch = False
+
+    if GridSearch:
+        grid_search = GridSearchCV(
+            estimator=mor,
+            param_grid=param_grid,
+            cv=cv,
+            scoring=scoring,
+            refit='R2',
+            verbose=3,
+            n_jobs=1
+        )
+        print("Starting GridSearchCV for sequence with GroupKFold ...")
+    else:
+        grid_search = RandomizedSearchCV(
+            estimator=mor,
+            param_distributions=param_grid,
+            n_iter=RandomIter,
+            cv=cv,
+            scoring=scoring,
+            refit='R2',
+            random_state=42,
+            n_jobs=1,
+            verbose=1,
+            return_train_score=True,
+            error_score='raise',
+        )
+        print("Starting RandomizedSearchCV for sequence with GroupKFold ...")
+        print(f'RandomizedSearchCV: Searching {RandomIter} random combinations with {n_folds}-fold CV → total {RandomIter * n_folds} fits')
+
+    with joblib.parallel_backend('threading'):
+        grid_search.fit(X_train, y_train, groups=run_ids_train)
+
+    best_model = grid_search.best_estimator_
+    best_params = grid_search.best_params_
+    best_cv_r2 = grid_search.best_score_
+
+    print("\n=== Sequence Tuning Complete ===")
+    print(f"Best CV R2 : {best_cv_r2:.4f}")
+    print("Best parameters:")
+    for key, value in best_params.items():
+        print(f"  {key:<25}: {value}")
+
+    return best_model, best_params, best_cv_r2
+
+    param_grid = {
+        'n_estimators': [200, 400, 600],
+        'max_depth': [None, 2, 4, 6, 8, 10],
+        'max_features': ['sqrt', 'log2'],
+        'min_samples_leaf': [2, 4],
+        'min_samples_split': [2, 4, 5],
+        'bootstrap': [True],
+        'oob_score': [True]
+    }
+
+    # ── Classifier instead of Regressor ──────────────────────────────────────
+    rfc = RandomForestClassifier(random_state=42, oob_score=True)
+
+    cv = GroupKFold(n_splits=n_folds)
+
+    # ── Classification metrics instead of regression metrics ─────────────────
+    scoring = {
+        'Accuracy':  'accuracy',
+        'F1_Macro':  'f1_macro',       # good for imbalanced classes
+        'F1_Weighted': 'f1_weighted'   # accounts for class frequency
+    }
+
+    RandomIter = 10
+    GridSearch = False
+
+    if GridSearch:
+        grid_search = GridSearchCV(
+            estimator=rfc,
+            param_grid=param_grid,
+            cv=cv,
+            scoring=scoring,
+            refit='F1_Macro',          # ← refit on F1 instead of R2
+            verbose=3,
+            n_jobs=1
+        )
+        print("Starting GridSearchCV with GroupKFold ...")
+    else:
+        grid_search = RandomizedSearchCV(
+            estimator=rfc,
+            param_distributions=param_grid,
+            n_iter=RandomIter,
+            cv=cv,
+            scoring=scoring,
+            refit='F1_Macro',          # ← refit on F1 instead of R2
+            random_state=42,
+            n_jobs=1,
+            verbose=1,
+            return_train_score=True,
+            error_score='raise',
+        )
+        print("Starting RandomizedSearchCV with GroupKFold ...")
+        print(f'RandomizedSearchCV: Searching {RandomIter} random combinations '
+              f'with {n_folds}-fold CV → total {RandomIter * n_folds} fits')
+
+    with joblib.parallel_backend('threading'):
+        grid_search.fit(X_train, y_train, groups=run_ids_train)
+
+    best_model  = grid_search.best_estimator_
+    best_params = grid_search.best_params_
+    best_cv_f1  = grid_search.best_score_
+
+    print("\n=== Tuning Complete ===")
+    print(f"Best CV F1 (Macro)  : {best_cv_f1:.4f}")
+    print("Best parameters:")
+    for key, value in best_params.items():
+        print(f"  {key:<20}: {value}")
+
+    os.makedirs(model_path, exist_ok=True)
+    save_path = os.path.join(model_path, ModelName)
+    joblib.dump(best_model, save_path)
+    print(f"\nBest model saved → {save_path}")
+
+    return best_model, best_params
+
+
+def train_RFSequenceModel(ModelPath, ModelName, X_train, y_train, train_runID):
+    """
+    Trains a MultiOutputRegressor with RandomForest to predict the disconnection ranks for all 10 pairs.
+    y_train: array of shape (n_samples, 10) with ranks 1-10 for each pair.
+    """
+    best_model, best_params, best_cv_r2 = perform_cross_validation_and_tuning_for_sequence(
+        X_train, y_train, train_runID, ModelPath, ModelName, n_folds=5
+    )
+    return best_model, best_params, best_cv_r2
+    best_rfc_model, best_params = perform_cross_validation_and_tuning_for_RFC(
+        X_train, y_train, train_runID, ModelPath, ModelName, n_folds=5
+    )
+    return best_rfc_model, best_params
+
+def plot_feature_importances_train_test(
+    model,
+    X_train,
+    y_train,
+    X_test,
+    y_test,
+    save_path,
+    title_suffix="",
+    top_n=20,
+    n_repeats=5,
+    model_type='Sequence'
+):
+    """
+    Plot permutation importances for train and test datasets side by side.
+    Importance is measured as the increase in MAE after shuffling one feature.
+    """
+    train_result = permutation_importance(
+        model,
+        X_train,
+        y_train,
+        scoring='neg_mean_absolute_error',
+        n_repeats=n_repeats,
+        random_state=42,
+        n_jobs=1
+    )
+    test_result = permutation_importance(
+        model,
+        X_test,
+        y_test,
+        scoring='neg_mean_absolute_error',
+        n_repeats=n_repeats,
+        random_state=42,
+        n_jobs=1
+    )
+
+    feature_names = np.asarray(X_train.columns)
+    train_importances = pd.Series(train_result.importances_mean, index=feature_names)
+    test_importances = pd.Series(test_result.importances_mean, index=feature_names)
+    top_features = (
+        pd.concat([train_importances.abs(), test_importances.abs()], axis=1)
+        .max(axis=1)
+        .nlargest(top_n)
+        .index
+    )
+
+    train_top = train_importances.loc[top_features]
+    test_top = test_importances.loc[top_features]
+
+    fig, axes = plt.subplots(1, 2, figsize=(18, 10), sharey=True)
+    sns.barplot(
+        x=train_top.values,
+        y=train_top.index,
+        color='tab:blue',
+        ax=axes[0]
+    )
+    axes[0].set_title(f'Train Set \nTop {top_n}', fontsize=TitleFontSize)
+    axes[0].set_xlabel('Increase in MAE after permutation', fontsize=axisFontSize)
+    axes[0].set_ylabel('Feature', fontsize=axisFontSize)
+    axes[0].grid(True, axis='x', alpha=0.3)
+
+    sns.barplot(
+        x=test_top.values,
+        y=test_top.index,
+        color='tab:red',
+        ax=axes[1]
+    )
+    axes[1].set_title(f'Test Set \nTop {top_n}' , fontsize=TitleFontSize)
+    axes[1].set_xlabel('Increase in MAE after permutation', fontsize=axisFontSize)
+    axes[1].set_ylabel('', fontsize=axisFontSize)
+    axes[1].grid(True, axis='x', alpha=0.3)
+
+    fig.suptitle(f'{model_type} Permutation Feature Importances (Top {top_n})\n{title_suffix}', fontsize=TitleFontSize + 2)
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    print(f"Train/test permutation feature importance plot saved to {save_path}")
+    return train_importances, test_importances
+
+
+def plot_aggregated_feature_importances(
+    train_agg_df,
+    test_agg_df,
+    save_path,
+    title_suffix="",
+    top_n=20,
+    model_type='Sequence',
+    pair_order=None
+):
+    """
+    Plot aggregated feature importances for train/test.
+
+    Top row:
+      - Top individual aggregated features
+
+    Bottom row:
+      - Total importance aggregated by base pair
+    """
+    if train_agg_df.empty or test_agg_df.empty:
+        print("No aggregated data to plot.")
+        return
+
+    if pair_order is None:
+        pair_order = BasePairs_DNA_RNA_Formet
+
+    def aggregate_by_pair(agg_df):
+        pair_scores = {pair: 0.0 for pair in pair_order}
+
+        for _, row in agg_df.iterrows():
+            feature_name = str(row['Feature'])
+            importance = float(row['Mean'])
+
+            for pair in pair_order:
+                if feature_name.endswith(f"_{pair}") or f"_{pair}_" in feature_name:
+                    pair_scores[pair] += importance
+                    break
+
+        return pd.Series(pair_scores).reindex(pair_order)
+
+    train_top = train_agg_df.head(top_n).set_index('Feature')['Mean']
+    test_top = test_agg_df.head(top_n).set_index('Feature')['Mean']
+
+    train_pair_importance = aggregate_by_pair(train_agg_df)
+    test_pair_importance = aggregate_by_pair(test_agg_df)
+
+    fig, axes = plt.subplots(
+        2,
+        2,
+        figsize=(20, 16),
+        gridspec_kw={'height_ratios': [2.2, 1.2]}
+    )
+
+    # ====================== Top row: individual features ======================
+    sns.barplot(
+        x=train_top.values,
+        y=train_top.index,
+        color='tab:blue',
+        ax=axes[0, 0]
+    )
+    axes[0, 0].set_title('Train Set - Top Features', fontsize=TitleFontSize)
+    axes[0, 0].set_xlabel('Mean importance', fontsize=axisFontSize)
+    axes[0, 0].set_ylabel('Feature', fontsize=axisFontSize)
+    axes[0, 0].grid(True, axis='x', alpha=0.3)
+
+    sns.barplot(
+        x=test_top.values,
+        y=test_top.index,
+        color='tab:red',
+        ax=axes[0, 1]
+    )
+    axes[0, 1].set_title('Test Set - Top Features', fontsize=TitleFontSize)
+    axes[0, 1].set_xlabel('Mean importance', fontsize=axisFontSize)
+    axes[0, 1].set_ylabel('', fontsize=axisFontSize)
+    axes[0, 1].grid(True, axis='x', alpha=0.3)
+
+    # ====================== Bottom row: base-pair totals ======================
+    sns.barplot(
+        x=train_pair_importance.values,
+        y=train_pair_importance.index,
+        color='tab:blue',
+        ax=axes[1, 0]
+    )
+    axes[1, 0].set_title('Train Set - Total by Base Pair', fontsize=TitleFontSize)
+    axes[1, 0].set_xlabel('Total mean importance', fontsize=axisFontSize)
+    axes[1, 0].set_ylabel('Base pair', fontsize=axisFontSize)
+    axes[1, 0].grid(True, axis='x', alpha=0.3)
+
+    sns.barplot(
+        x=test_pair_importance.values,
+        y=test_pair_importance.index,
+        color='tab:red',
+        ax=axes[1, 1]
+    )
+    axes[1, 1].set_title('Test Set - Total by Base Pair', fontsize=TitleFontSize)
+    axes[1, 1].set_xlabel('Total mean importance', fontsize=axisFontSize)
+    axes[1, 1].set_ylabel('', fontsize=axisFontSize)
+    axes[1, 1].grid(True, axis='x', alpha=0.3)
+
+    fig.suptitle(
+        f'Aggregated Feature Importances\n{title_suffix}',
+        fontsize=TitleFontSize + 2
+    )
+
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Aggregated train/test feature importance plot saved to {save_path}")
+
+
+def _load_model_if_needed(model_or_path):
+    if isinstance(model_or_path, str):
+        if not os.path.exists(model_or_path):
+            raise FileNotFoundError(f"Model file not found: {model_or_path}")
+        model = joblib.load(model_or_path)
+    else:
+        model = model_or_path
+
+    if hasattr(model, 'named_steps'):
+        # Try to find the final estimator in a pipeline
+        for step in reversed(model.named_steps.values()):
+            if hasattr(step, 'feature_importances_') or hasattr(step, 'estimators_'):
+                model = step
+                break
+    elif hasattr(model, 'steps'):
+        for _, step in reversed(model.steps):
+            if hasattr(step, 'feature_importances_') or hasattr(step, 'estimators_'):
+                model = step
+                break
+
+    return model
+
+def prepare_sequence_rank_data_for_regressor(
+    feature_df_raw: pd.DataFrame,
+    unzip_times: pd.Series,
+    PickedRuns,
+    startCutoff=0.10,
+    timeframe_fraction: float = 1.0,
+    data_label: str = 'data'
+):
+    print(f"\nPreparing sequence-rank {data_label} data using "
+          f"{startCutoff*100:.0f}-{timeframe_fraction*100:.0f}% frames...")
+
+    feature_cols = [col for col in feature_df_raw.columns if col not in ['run_id', 'Frame']]
+    n_pairs = 10
+    bond_cols = feature_cols[:n_pairs]
+    agg_funcs = ['mean', 'std', 'max', 'min']
+
+    final_agg_cols = [
+        f'{col}_{stat}'
+        for col in feature_cols
+        for stat in agg_funcs
+    ]
+
+    aggregated_data_list = []
+    rank_labels = {}
+
+    for run_id in PickedRuns:
+        group = (
+            feature_df_raw[feature_df_raw['run_id'] == run_id]
+            .sort_values('Frame')
+            .reset_index(drop=True)
+        )
+
+        sep_frame = unzip_times.get(run_id, np.nan)
+        if pd.isna(sep_frame) or group.empty:
+            continue
+
+        full_group = group[group['Frame'] <= sep_frame]
+
+        first_permanent = {}
+        for col in bond_cols:
+            bond_series = full_group[col].values
+
+            last_nonzero_idx = -1
+            for idx in range(len(bond_series) - 1, -1, -1):
+                if bond_series[idx] > 0:
+                    last_nonzero_idx = idx
+                    break
+
+            if last_nonzero_idx == -1:
+                first_permanent[col] = full_group['Frame'].iloc[0]
+            elif last_nonzero_idx == len(bond_series) - 1:
+                first_permanent[col] = full_group['Frame'].iloc[-1]
+            else:
+                first_permanent[col] = full_group['Frame'].iloc[last_nonzero_idx + 1]
+
+        sequence = sorted(bond_cols, key=lambda c: first_permanent[c])
+        ranks = {pair: rank for rank, pair in enumerate(sequence, 1)}
+        rank_labels[run_id] = tuple(ranks[col] for col in bond_cols)
+
+        start_cutoff = int(sep_frame * startCutoff)
+        end_cutoff = int(sep_frame * timeframe_fraction)
+
+        if start_cutoff >= end_cutoff:
+            start_cutoff = 1
+
+        early_group = group[
+            (group['Frame'] >= start_cutoff) &
+            (group['Frame'] <= end_cutoff)
+        ]
+
+        if early_group.empty:
+            continue
+
+        agg_df = early_group[feature_cols].agg(agg_funcs)
+        agg_values_flat = agg_df.T.values.flatten()
+
+        row = pd.DataFrame(data=[agg_values_flat], columns=final_agg_cols)
+        row['run_id'] = run_id
+        aggregated_data_list.append(row)
+
+    if not aggregated_data_list:
+        raise ValueError("No valid runs found for sequence-rank data.")
+
+    aggregated_df = pd.concat(aggregated_data_list, ignore_index=True)
+
+    label_df = pd.DataFrame.from_dict(
+        rank_labels,
+        orient='index',
+        columns=[f'rank_pair{i+1}' for i in range(10)]
+    )
+    label_df.index.name = 'run_id'
+    label_df = label_df.reset_index()
+
+    merged = pd.merge(aggregated_df, label_df, on='run_id', how='inner')
+    merged = merged[merged['run_id'].isin(PickedRuns)]
+
+    rank_cols = [f'rank_pair{i+1}' for i in range(10)]
+    X = merged.drop(columns=['run_id'] + rank_cols)
+    y = merged[rank_cols].values
+    run_ids = merged['run_id'].values
+
+    print(f"Sequence-rank data complete. X shape: {X.shape}, y shape: {y.shape}")
+
+    return X, y, run_ids
+
+def plot_aggregated_feature_importance(model_or_path, topN=20, save_path=None, title_prefix='Model', model_type='Sequence'):
+    """Load a RandomForest or MultiOutputRegressor model, aggregate importance by feature and by pair, and plot results."""
+    model = _load_model_if_needed(model_or_path)
+
+    feature_names = None
+    importances = None
+
+    if hasattr(model, 'feature_importances_') and hasattr(model, 'feature_names_in_'):
+        feature_names = np.array(model.feature_names_in_, dtype=str)
+        importances = np.array(model.feature_importances_, dtype=float)
+    elif hasattr(model, 'estimators_') and len(model.estimators_) > 0:
+        first_est = model.estimators_[0]
+        if hasattr(first_est, 'feature_importances_') and hasattr(first_est, 'feature_names_in_'):
+            feature_names = np.array(first_est.feature_names_in_, dtype=str)
+            importances = np.mean([est.feature_importances_ for est in model.estimators_], axis=0)
+
+    if feature_names is None or importances is None:
+        print("Error: The loaded model does not have required feature importance attributes.")
+        return
+
+    importance_series = pd.Series(importances, index=feature_names)
+    importance_series = pd.Series(importances, index=feature_names)
+
+    suffix_pattern = re.compile(r'_(mean|std|max|min)$')
+    aggregated_scores = {}
+    for name, score in importance_series.items():
+        base_name = suffix_pattern.sub('', name)
+        aggregated_scores[base_name] = aggregated_scores.get(base_name, 0.0) + float(score)
+
+    agg_importance_series = pd.Series(aggregated_scores).sort_values(ascending=False)
+    top_features = agg_importance_series.head(topN)
+
+    print("\n--- Aggregated Feature Importance (By Tooth-Pair) ---")
+    print(f"Top {topN} most important tooth-pair features (Total Importance: {top_features.sum():.4f}):")
+    print(top_features)
+
+    pair_scores = {name: 0.0 for name in BasePairs_DNA_RNA_Formet}
+    for base_name, score in agg_importance_series.items():
+        tooth_name = base_name.split('_')[-1]
+        if tooth_name in pair_scores:
+            pair_scores[tooth_name] += float(score)
+
+    pair_importance_series = pd.Series(pair_scores)
+    pair_importance_series = pair_importance_series.reindex(BasePairs_DNA_RNA_Formet)
+
+    print("\n--- Aggregated Feature Importance (By Pair Number) ---")
+    print("Total Importance for all features within each Pair (1-10):")
+    print(pair_importance_series)
+
+    figsize = (14, 10)
+    fig, axes = plt.subplots(1, 2, figsize=figsize)
+    plt.suptitle(f"{title_prefix} ({model_type}): Aggregated Feature Importance", fontsize=16)
+
+    sns.barplot(
+        x=top_features.values,
+        y=top_features.index,
+        hue=top_features.index,
+        palette="rocket",
+        legend=False,
+        ax=axes[0]
+    )
+    axes[0].set_title(f'Top {topN} Base-Pair Feature Importances')
+    axes[0].set_xlabel('Total Importance Score')
+    axes[0].set_ylabel('Base-Pair Feature')
+    axes[0].grid(axis='x', alpha=0.5)
+
+    sns.barplot(
+        x=pair_importance_series.values,
+        y=pair_importance_series.index,
+        hue=pair_importance_series.index,
+        palette="viridis",
+        legend=False,
+        ax=axes[1]
+    )
+    axes[1].set_title('Total Importance by Base Pair')
+    axes[1].set_xlabel('Total Importance Score')
+    axes[1].set_ylabel('Base Pair')
+    axes[1].grid(axis='x', alpha=0.5)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    if save_path is not None:
+        fig.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f'Aggregated model importance plot saved to {save_path}')
+    plt.show(block=False)
+    plt.pause(0.001)
+    plt.close(fig)
+
+
+def plot_all_runs_summary(AllR2_train, AllR2_test, AllMAE_train, AllMAE_test,
+                          early_grid, n_runs, save_path=None, name='Run Summary', model_type='Sequence'):
+    rows = []
+    for pct in early_grid:
+        rows.append({
+            'pct': pct * 100,
+            'R2_Train_Mean': np.mean(AllR2_train[pct]) if AllR2_train[pct] else np.nan,
+            'R2_Train_Std': np.std(AllR2_train[pct]) if AllR2_train[pct] else np.nan,
+            'R2_Test_Mean': np.mean(AllR2_test[pct]) if AllR2_test[pct] else np.nan,
+            'R2_Test_Std': np.std(AllR2_test[pct]) if AllR2_test[pct] else np.nan,
+            'MAE_Train_Mean': np.mean(AllMAE_train[pct]) if AllMAE_train[pct] else np.nan,
+            'MAE_Train_Std': np.std(AllMAE_train[pct]) if AllMAE_train[pct] else np.nan,
+            'MAE_Test_Mean': np.mean(AllMAE_test[pct]) if AllMAE_test[pct] else np.nan,
+            'MAE_Test_Std': np.std(AllMAE_test[pct]) if AllMAE_test[pct] else np.nan,
+        })
+
+    summary_df = pd.DataFrame(rows).dropna(subset=['R2_Test_Mean', 'MAE_Test_Mean'])
+    if summary_df.empty:
+        print('No summary data available for all runs.')
+        return summary_df
+
+    fig, ax1 = plt.subplots(figsize=(14, 8))
+    ax1.plot(summary_df['pct'], summary_df['R2_Train_Mean'], 'o-', color='tab:blue', label='Train R²')
+    ax1.fill_between(summary_df['pct'],
+                     summary_df['R2_Train_Mean'] - summary_df['R2_Train_Std'],
+                     summary_df['R2_Train_Mean'] + summary_df['R2_Train_Std'],
+                     color='tab:blue', alpha=0.15)
+    ax1.plot(summary_df['pct'], summary_df['R2_Test_Mean'], 's-', color='tab:red', label='Test R²')
+    ax1.fill_between(summary_df['pct'],
+                     summary_df['R2_Test_Mean'] - summary_df['R2_Test_Std'],
+                     summary_df['R2_Test_Mean'] + summary_df['R2_Test_Std'],
+                     color='tab:red', alpha=0.15)
+    ax1.set_xlabel('Early trajectory used (%)')
+    ax1.set_ylabel('Mean R²')
+    ax1.set_ylim(-1, 1.05)
+    ax1.grid(True, alpha=0.3)
+
+    ax2 = ax1.twinx()
+    ax2.plot(summary_df['pct'], summary_df['MAE_Train_Mean'], 'o--', color='tab:blue', label='Train MAE')
+    ax2.fill_between(summary_df['pct'],
+                     summary_df['MAE_Train_Mean'] - summary_df['MAE_Train_Std'],
+                     summary_df['MAE_Train_Mean'] + summary_df['MAE_Train_Std'],
+                     color='tab:blue', alpha=0.12)
+    ax2.plot(summary_df['pct'], summary_df['MAE_Test_Mean'], 's--', color='tab:red', label='Test MAE')
+    ax2.fill_between(summary_df['pct'],
+                     summary_df['MAE_Test_Mean'] - summary_df['MAE_Test_Std'],
+                     summary_df['MAE_Test_Mean'] + summary_df['MAE_Test_Std'],
+                     color='tab:red', alpha=0.12)
+    ax2.set_ylabel('Mean MAE')
+
+    handles1, labels1 = ax1.get_legend_handles_labels()
+    handles2, labels2 = ax2.get_legend_handles_labels()
+    ax1.legend(handles1 + handles2, labels1 + labels2,
+               loc='upper left', frameon=True, fontsize='medium')
+
+    plt.title(f'{name} ({model_type}): Summary Across {n_runs} Runs')
+    plt.tight_layout()
+    if save_path is not None:
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f'All-runs summary plot saved to {save_path}')
+    plt.show(block=False)
+    plt.pause(0.001)
+    plt.close(fig)
+    return summary_df
+
+
+def aggregate_feature_importance_stats(importances_list):
+    """Aggregate feature importance values across multiple runs."""
+    if not importances_list:
+        return pd.DataFrame()
+    df = pd.DataFrame(importances_list)
+    summary_df = pd.DataFrame({
+        'Feature': df.columns,
+        'Min': df.min(),
+        'Mean': df.mean(),
+        'Max': df.max(),
+        'Std': df.std(),
+        'Median': df.median(),
+    }).reset_index(drop=True)
+    return summary_df.sort_values('Mean', ascending=False)
+
+
+def aggregate_run_predictions(predictions_by_run, method='mean'):
+    """Aggregate predictions for the same run across multiple repeats."""
+    aggregated = {}
+    for run_id, preds in predictions_by_run.items():
+        preds_arr = np.vstack(preds)
+        if method == 'mean':
+            agg = np.rint(preds_arr.mean(axis=0)).astype(int)
+        elif method == 'mode':
+            mode_result = mode(np.rint(preds_arr).astype(int), axis=0)
+            mode_vals = mode_result.mode
+            if getattr(mode_vals, 'ndim', 0) > 1:
+                if mode_vals.shape[0] == 1:
+                    mode_vals = mode_vals[0]
+                else:
+                    mode_vals = np.squeeze(mode_vals, axis=0)
+            agg = mode_vals.astype(int)
+        else:
+            raise ValueError(f"Unknown aggregation method: {method}")
+        aggregated[run_id] = agg
+    return aggregated
+
+
+def build_aggregated_dataset(predictions_by_run, true_by_run, method='mean'):
+    """Build aggregated prediction and truth arrays for all available runs."""
+    run_ids = []
+    preds = []
+    truths = []
+    for run_id, true_val in true_by_run.items():
+        if run_id not in predictions_by_run:
+            continue
+        pred_list = predictions_by_run[run_id]
+        if not pred_list:
+            continue
+        preds_arr = np.vstack(pred_list)
+        if method == 'mean':
+            agg_pred = np.rint(preds_arr.mean(axis=0)).astype(int)
+        elif method == 'mode':
+            mode_result = mode(np.rint(preds_arr).astype(int), axis=0)
+            mode_vals = mode_result.mode
+            if getattr(mode_vals, 'ndim', 0) > 1:
+                if mode_vals.shape[0] == 1:
+                    mode_vals = mode_vals[0]
+                else:
+                    mode_vals = np.squeeze(mode_vals, axis=0)
+            agg_pred = mode_vals.astype(int)
+        else:
+            raise ValueError(f"Unknown aggregation method: {method}")
+        run_ids.append(run_id)
+        preds.append(agg_pred)
+        truths.append(true_val)
+
+    if not run_ids:
+        return np.empty((0, 10)), np.empty((0, 10)), np.array([], dtype=int)
+
+    return np.vstack(preds), np.vstack(truths), np.array(run_ids, dtype=int)
+
+
+def evaluate_model_on_train_test_data(Name, FigPath,
+    model,
+    X_train, Y_train, run_ids,
+    X_test, Y_test,
+    feature_cols,
+    startFrame=0.0,
+    timeframe_fraction=1.0,
+    y_train_pred=None,
+    y_test_pred=None,
+    aggregate_label=None):
+    """
+    Comprehensive evaluation & visualization of the trained model on train and test data.
+    For sequence model, Y are ranks (1-10 for each pair).
+    If model is None, y_train_pred and y_test_pred must be provided.
+    """
+    datasets = [("Train", X_train, Y_train, y_train_pred),
+                ("Test",  X_test,  Y_test,  y_test_pred)]
+
+    y_preds  = []
+    metrics  = []
+
+    for set_name, X_data, y_true, y_pred_override in datasets:
+        if model is not None:
+            print(f"\nPreparing data for prediction on {set_name} set ...")
+            print(f"Prediction matrix: {len(X_data)} runs x {X_data.shape[1]} features.")
+            y_pred = model.predict(X_data)
+        else:
+            if y_pred_override is None:
+                raise ValueError("No predictions provided for aggregated evaluation.")
+            y_pred = y_pred_override
+            if X_data is not None:
+                print(f"\nAggregated evaluation for {set_name} set ...")
+                print(f"Prediction matrix: {len(y_pred)} runs x {y_pred.shape[1]} outputs.")
+
+        y_preds.append(y_pred)
+
+        # For multi-output regressor, compute average R2 and MAE
+        r2_avg = np.mean([r2_score(y_true[:, i], y_pred[:, i]) for i in range(10)])
+        mae_avg = np.mean([mean_absolute_error(y_true[:, i], y_pred[:, i]) for i in range(10)])
+
+        percentage = timeframe_fraction * 100
+        print(f"=== {set_name} Performance — {percentage:.0f}% frames ===")
+        print(f"Average R2 : {r2_avg:.4f}")
+        print(f"Average MAE: {mae_avg:.4f}")
+
+        if aggregate_label is not None:
+            print(f"Aggregation method: {aggregate_label}")
+
+        metrics.append((r2_avg, mae_avg))
+
+    y_train_pred, y_test_pred = y_preds
+    r2_train, mae_train = metrics[0]
+    r2_test,  mae_test  = metrics[1]
+
+    if model is not None and X_train is not None and X_test is not None:
+        # ====================== Plot 1: Feature Importance ======================
+        fig, ax = plt.subplots(figsize=(12, 8))
+
+        if hasattr(model, 'feature_importances_') or hasattr(model, 'estimators_'):
+            if hasattr(model, 'feature_importances_'):
+                importances = pd.Series(model.feature_importances_, index=X_train.columns)
+            else:
+                importances = pd.Series(model.estimators_[0].feature_importances_, index=X_train.columns)
+            top_20 = importances.nlargest(20)
+            sns.barplot(x=top_20.values, y=top_20.index, color='tab:blue', ax=ax)
+            ax.set_title(f'{Name} — Top 20 Feature Importances\n'
+                         f'Timeframe = [{startFrame*100:.0f}, {percentage:.0f}]% of frames',
+                         fontsize=14, fontweight='bold', pad=12)
+            ax.set_xlabel('Importance Score', fontsize=12)
+            ax.set_ylabel('Feature', fontsize=12)
+            ax.grid(True, alpha=0.3)
+        else:
+            ax.text(0.5, 0.5, "Feature Importance Not Available",
+                    ha='center', va='center', fontsize=14, transform=ax.transAxes)
+
+        plt.tight_layout()
+        save_path = os.path.join(FigPath,
+            f'{Name}_Feature_Importance_{startFrame}Start_{timeframe_fraction}End.png')
+        fig.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f"\nFeature importance plot saved to:\n{save_path}")
+        plt.show(block=False)
+        plt.pause(0.001)
+
+        train_test_save_path = os.path.join(FigPath,
+            f'{Name}_TrainTest_Permutation_Feature_Importance_{startFrame}Start_{timeframe_fraction}End.png')
+        plot_feature_importances_train_test(
+            model=model,
+            X_train=X_train,
+            y_train=Y_train,
+            X_test=X_test,
+            y_test=Y_test,
+            save_path=train_test_save_path,
+            title_suffix=(
+                f'{Name} | Timeframe = [{startFrame*100:.0f}, {percentage:.0f}]% of frames'
+            )
+        )
+
+    return (r2_train, mae_train, r2_test, mae_test)
+
+
+def save_feature_importance_summary(
+    summary_df,
+    save_csv_path,
+    save_plot_path,
+    title,
+    top_n=40,
+    pair_order=None
+):
+    if summary_df.empty:
+        print(f"No summary data to save for {title}.")
+        return
+
+    if pair_order is None:
+        pair_order = BasePairs_DNA_RNA_Formet
+
+    summary_df.to_csv(save_csv_path, index=False)
+
+    # ====================== Top feature importance plot ======================
+    top_df = summary_df.head(top_n).copy()
+
+    fig, ax = plt.subplots(figsize=(14, max(8, top_n * 0.25 + 2)))
+    ax.barh(
+        top_df['Feature'][::-1],
+        top_df['Mean'][::-1],
+        xerr=top_df['Std'][::-1],
+        color='tab:blue',
+        alpha=0.8
+    )
+    ax.set_title(title, fontsize=TitleFontSize)
+    ax.set_xlabel('Mean importance', fontsize=axisFontSize)
+    ax.set_ylabel('Feature', fontsize=axisFontSize)
+    ax.grid(True, axis='x', alpha=0.3)
+    plt.tight_layout()
+    fig.savefig(save_plot_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    # ====================== Aggregate importance by base pair ======================
+    pair_scores = {pair: 0.0 for pair in pair_order}
+
+    for _, row in summary_df.iterrows():
+        feature_name = str(row['Feature'])
+        importance = float(row['Mean'])
+
+        for pair in pair_order:
+            if feature_name.endswith(f"_{pair}") or f"_{pair}_" in feature_name:
+                pair_scores[pair] += importance
+                break
+
+    pair_df = pd.DataFrame({
+        'Pair': list(pair_scores.keys()),
+        'Total_Mean_Importance': list(pair_scores.values())
+    })
+
+    pair_df['Pair_Number'] = np.arange(1, len(pair_df) + 1)
+    pair_df = pair_df[['Pair_Number', 'Pair', 'Total_Mean_Importance']]
+
+    pair_csv_path = save_csv_path.replace('.csv', '_ByBasePair.csv')
+    pair_plot_path = save_plot_path.replace('.png', '_ByBasePair.png')
+
+    pair_df.to_csv(pair_csv_path, index=False)
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    ax.barh(
+        pair_df['Pair'][::-1],
+        pair_df['Total_Mean_Importance'][::-1],
+        color='tab:green',
+        alpha=0.85
+    )
+    ax.set_title(f'{title}\nTotal Importance by Base Pair', fontsize=TitleFontSize)
+    ax.set_xlabel('Total mean importance', fontsize=axisFontSize)
+    ax.set_ylabel('Base pair', fontsize=axisFontSize)
+    ax.grid(True, axis='x', alpha=0.3)
+    plt.tight_layout()
+    fig.savefig(pair_plot_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Feature importance summary saved to {save_csv_path}")
+    print(f"Feature importance plot saved to {save_plot_path}")
+    print(f"Base-pair importance summary saved to {pair_csv_path}")
+    print(f"Base-pair importance plot saved to {pair_plot_path}")
+    
+def PerformancePlot_Sequence(AllAcc_train, AllAcc_test, AllF1_train, AllF1_test, early_grid, n_runs, startCutOff, SavePlotAdress, model_type='Sequence'):
+    plot_data = []
+    for i, pct in enumerate(early_grid):
+        for run_idx in range(n_runs):
+            # Safely access lists; fill missing entries with NaN so all planned runs appear
+            r2_train_val = AllAcc_train[pct][run_idx] if run_idx < len(AllAcc_train[pct]) else np.nan
+            r2_test_val  = AllAcc_test[pct][run_idx]  if run_idx < len(AllAcc_test[pct])  else np.nan
+            mae_train_val = AllF1_train[pct][run_idx] if run_idx < len(AllF1_train[pct]) else np.nan
+            mae_test_val  = AllF1_test[pct][run_idx]  if run_idx < len(AllF1_test[pct])  else np.nan
+            plot_data.append({
+                'Frames Range (%)': f"{startCutOff[i]*100:.0f}–{pct*100:.0f}",
+                'Pct_Value': pct * 100,
+                'Run': f'Run {run_idx+1}',
+                'R2_Train': r2_train_val,
+                'R2_Test':  r2_test_val,
+                'MAE_Train':  mae_train_val,
+                'MAE_Test':   mae_test_val
+            })
+
+    df_plot = pd.DataFrame(plot_data)
+
+    sns.set_style("whitegrid")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+
+    if df_plot.empty:
+        print("No sequence performance data available for plotting.")
+        return
+
+    fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+
+    # ==================== R² - Train & Test ====================
+    seq_r2_train = df_plot.dropna(subset=['R2_Train'])
+    seq_r2_test  = df_plot.dropna(subset=['R2_Test'])
+    seq_mae_train = df_plot.dropna(subset=['MAE_Train'])
+    seq_mae_test  = df_plot.dropna(subset=['MAE_Test'])
+
+    if not seq_r2_train.empty:
+        sns.boxplot(data=seq_r2_train, x='Frames Range (%)', y='R2_Train', ax=axes[0],
+                    color='blue', width=0.4, label='Train')
+        sns.stripplot(data=seq_r2_train, x='Frames Range (%)', y='R2_Train', ax=axes[0],
+                      color='blue', size=7, alpha=0.8, jitter=True)
+
+    if not seq_r2_test.empty:
+        sns.boxplot(data=seq_r2_test, x='Frames Range (%)', y='R2_Test', ax=axes[0],
+                    color='red', width=0.4, label='Test')
+        sns.stripplot(data=seq_r2_test, x='Frames Range (%)', y='R2_Test', ax=axes[0],
+                      color='red', size=7, alpha=0.8, jitter=True)
+
+    axes[0].set_title('R² Performance (Train vs Test)', fontweight='bold', fontsize=14)
+    axes[0].set_xlabel('Frames Range (%)')
+    axes[0].set_ylabel('R² Score')
+    axes[0].set_ylim(-1, 1.05)
+    axes[0].legend(title='Dataset', fontsize=12)
+
+    # ==================== MAE - Train & Test ====================
+    if not seq_mae_train.empty:
+        sns.boxplot(data=seq_mae_train, x='Frames Range (%)', y='MAE_Train', ax=axes[1],
+                    color='blue', width=0.4, label='Train')
+        sns.stripplot(data=seq_mae_train, x='Frames Range (%)', y='MAE_Train', ax=axes[1],
+                      color='blue', size=7, alpha=0.8, jitter=True)
+
+    if not seq_mae_test.empty:
+        sns.boxplot(data=seq_mae_test, x='Frames Range (%)', y='MAE_Test', ax=axes[1],
+                    color='red', width=0.4, label='Test')
+        sns.stripplot(data=seq_mae_test, x='Frames Range (%)', y='MAE_Test', ax=axes[1],
+                      color='red', size=7, alpha=0.8, jitter=True)
+
+    axes[1].set_title('MAE Performance (Train vs Test)', fontweight='bold', fontsize=14)
+    axes[1].set_xlabel('Frames Range (%)')
+    axes[1].set_ylabel('Mean Absolute Error (ranks)')
+    axes[1].set_ylim(0, 5)
+    axes[1].legend(title='Dataset', fontsize=12)
+
+    plt.suptitle(f'{model_type} Random Forest Sequence Prediction Performance Across {n_runs} Random Splits\n'
+                 f'(Box = distribution, Points = individual runs)',
+                 fontsize=16, fontweight='bold', y=0.98)
+
+    plt.tight_layout()
+    save_path = os.path.join(
+    SavePlotAdress,
+    f'RF{model_type}_CombinedBoxStrip_TrainTest_{n_runs}runs_{timestamp}.png')
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"{model_type} combined plot saved to {save_path}")
+
+    plt.show(block=False)
+
+    
+def PerformancePlot(AllR2_train, AllR2_test, AllMAE_train, AllMAE_test, early_grid, n_runs, startCutOff,SavePlotAdress,  model_type='Regressor'):
+    plot_data = []
+
+    for i, pct in enumerate(early_grid):
+        for run_idx in range(n_runs):
+            r2_train_val = AllR2_train[pct][run_idx] if run_idx < len(AllR2_train[pct]) else np.nan
+            r2_test_val  = AllR2_test[pct][run_idx]  if run_idx < len(AllR2_test[pct])  else np.nan
+            mae_train_val = AllMAE_train[pct][run_idx] if run_idx < len(AllMAE_train[pct]) else np.nan
+            mae_test_val  = AllMAE_test[pct][run_idx]  if run_idx < len(AllMAE_test[pct])  else np.nan
+            plot_data.append({
+                'Frames Range (%)': f"{startCutOff[i]*100:.0f}–{pct*100:.0f}",
+                'Pct_Value': pct * 100,
+                'Run': f'Run {run_idx+1}',
+                'R2_Train': r2_train_val,
+                'R2_Test':  r2_test_val,
+                'MAE_Train': mae_train_val,
+                'MAE_Test':  mae_test_val
+            })
+    
+    df_plot = pd.DataFrame(plot_data)
+    
+    sns.set_style("whitegrid")
+    plt.rcParams['figure.figsize'] = (15, 10)
+    plt.rcParams['font.size'] = 12
+    
+    if df_plot.empty:
+        print("No regression performance data available for plotting.")
+        return
+    
+    seq_r2_train = df_plot.dropna(subset=['R2_Train'])
+    seq_r2_test  = df_plot.dropna(subset=['R2_Test'])
+    seq_mae_train = df_plot.dropna(subset=['MAE_Train'])
+    seq_mae_test  = df_plot.dropna(subset=['MAE_Test'])
+    
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+    
+    # ==================== COMBINED TRAIN + TEST IN SAME PLOTS (Box + Strip) ====================
+    
+    fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+    
+    # ==================== R² - Train & Test in ONE plot ====================
+    if not seq_r2_train.empty:
+        sns.boxplot(data=seq_r2_train, x='Frames Range (%)', y='R2_Train', ax=axes[0], 
+                    color='blue', width=0.4, label='Train')
+        sns.stripplot(data=seq_r2_train, x='Frames Range (%)', y='R2_Train', ax=axes[0], 
+                      color='blue', size=7, alpha=0.8, jitter=True)
+    if not seq_r2_test.empty:
+        sns.boxplot(data=seq_r2_test, x='Frames Range (%)', y='R2_Test', ax=axes[0], 
+                    color='red', width=0.4, label='Test')
+        sns.stripplot(data=seq_r2_test, x='Frames Range (%)', y='R2_Test', ax=axes[0], 
+                      color='red', size=7, alpha=0.8, jitter=True)
+    
+    axes[0].set_title('R² Performance (Train vs Test)', fontweight='bold', fontsize=14)
+    axes[0].set_xlabel('Frames Range (%)')          # ← exactly as before
+    axes[0].set_ylabel('R² Score')
+    axes[0].legend(title='Dataset', fontsize=12)
+    
+    # ==================== MAE - Train & Test in ONE plot ====================
+    if not seq_mae_train.empty:
+        sns.boxplot(data=seq_mae_train, x='Frames Range (%)', y='MAE_Train', ax=axes[1], 
+                    color='blue', width=0.4, label='Train')
+        sns.stripplot(data=seq_mae_train, x='Frames Range (%)', y='MAE_Train', ax=axes[1], 
+                      color='blue', size=7, alpha=0.8, jitter=True)
+    if not seq_mae_test.empty:
+        sns.boxplot(data=seq_mae_test, x='Frames Range (%)', y='MAE_Test', ax=axes[1], 
+                    color='red', width=0.4, label='Test')
+        sns.stripplot(data=seq_mae_test, x='Frames Range (%)', y='MAE_Test', ax=axes[1], 
+                      color='red', size=7, alpha=0.8, jitter=True)
+    
+    axes[1].set_title('MAE Performance (Train vs Test)', fontweight='bold', fontsize=14)
+    axes[1].set_xlabel('Frames Range (%)')          # ← exactly as before
+    axes[1].set_ylabel('Mean Absolute Error (frames)')
+    axes[1].legend(title='Dataset', fontsize=12)
+    
+    plt.suptitle(f'{model_type} Random Forest Performance Across {n_runs} Random Splits\n'
+                 f'(Box = distribution, Points = individual runs)', 
+                 fontsize=16, fontweight='bold', y=0.98)
+    
+    plt.tight_layout()
+    save_path = os.path.join(
+    SavePlotAdress,
+    f'RF{model_type}_CombinedBoxStrip_TrainTest_{n_runs}runs_{timestamp}.png'
+    )
+
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"{model_type} combined plot saved to {save_path}")
+
+    plt.show(block=False)
+    plt.pause(0.005)
+
+
+def build_sequence_summary_dataframe(AllR2_train, AllR2_test, AllMAE_train, AllMAE_test, early_grid):
+    rows = []
+    for pct in early_grid:
+        rows.append({
+            'pct': pct * 100,
+            'R2_Train_Mean': np.mean(AllR2_train[pct]) if AllR2_train[pct] else np.nan,
+            'R2_Train_Std': np.std(AllR2_train[pct]) if AllR2_train[pct] else np.nan,
+            'R2_Test_Mean': np.mean(AllR2_test[pct]) if AllR2_test[pct] else np.nan,
+            'R2_Test_Std': np.std(AllR2_test[pct]) if AllR2_test[pct] else np.nan,
+            'MAE_Train_Mean': np.mean(AllMAE_train[pct]) if AllMAE_train[pct] else np.nan,
+            'MAE_Train_Std': np.std(AllMAE_train[pct]) if AllMAE_train[pct] else np.nan,
+            'MAE_Test_Mean': np.mean(AllMAE_test[pct]) if AllMAE_test[pct] else np.nan,
+            'MAE_Test_Std': np.std(AllMAE_test[pct]) if AllMAE_test[pct] else np.nan,
+        })
+    return pd.DataFrame(rows)
+
+
+def PlotSequenceSummary(AllR2_train, AllR2_test, AllMAE_train, AllMAE_test,
+                         early_grid, n_runs, SavePlotAdress, name, model_type='Sequence'):
+    summary_df = build_sequence_summary_dataframe(
+        AllR2_train, AllR2_test, AllMAE_train, AllMAE_test, early_grid
+    )
+    if summary_df.empty:
+        print('No sequence summary data available.')
+        return summary_df
+
+    x = summary_df['pct']
+
+    fig, ax1 = plt.subplots(figsize=(12, 7))
+    ax1.plot(x, summary_df['R2_Train_Mean'], 'o-', color='tab:blue', label='Train R²')
+    ax1.fill_between(x,
+                     summary_df['R2_Train_Mean'] - summary_df['R2_Train_Std'],
+                     summary_df['R2_Train_Mean'] + summary_df['R2_Train_Std'],
+                     color='tab:blue', alpha=0.15)
+    ax1.plot(x, summary_df['R2_Test_Mean'], 's-', color='tab:red', label='Test R²')
+    ax1.fill_between(x,
+                     summary_df['R2_Test_Mean'] - summary_df['R2_Test_Std'],
+                     summary_df['R2_Test_Mean'] + summary_df['R2_Test_Std'],
+                     color='tab:red', alpha=0.15)
+    ax1.set_xlabel('Early trajectory used (%)')
+    ax1.set_ylabel('Mean R²', color='black')
+    ax1.set_title(f'{name} ({model_type}): Sequence Regression Summary Across {n_runs} Runs')
+    ax1.grid(True, alpha=0.3)
+    ax1.set_ylim(-1, 1.05)
+
+    ax2 = ax1.twinx()
+    ax2.plot(x, summary_df['MAE_Train_Mean'], 'o--', color='tab:blue', label='Train MAE')
+    ax2.fill_between(x,
+                     summary_df['MAE_Train_Mean'] - summary_df['MAE_Train_Std'],
+                     summary_df['MAE_Train_Mean'] + summary_df['MAE_Train_Std'],
+                     color='tab:blue', alpha=0.12)
+    ax2.plot(x, summary_df['MAE_Test_Mean'], 's--', color='tab:red', label='Test MAE')
+    ax2.fill_between(x,
+                     summary_df['MAE_Test_Mean'] - summary_df['MAE_Test_Std'],
+                     summary_df['MAE_Test_Mean'] + summary_df['MAE_Test_Std'],
+                     color='tab:red', alpha=0.12)
+    ax2.set_ylabel('Mean MAE', color='black')
+
+    handles1, labels1 = ax1.get_legend_handles_labels()
+    handles2, labels2 = ax2.get_legend_handles_labels()
+    ax1.legend(handles1 + handles2, labels1 + labels2,
+               loc='upper left', frameon=True, fontsize='medium')
+
+    plt.tight_layout()
+    save_path = os.path.join(SavePlotAdress, f'{name}_SequenceSummary_{n_runs}runs.png')
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    print(f'Sequence summary plot saved to {save_path}')
+    return summary_df
+
+
+def PlotEarlyFramePredictionSummary(AllR2_test, AllMAE_test, early_grid,
+                                    SavePlotAdress, name,
+                                    target_r2: float = 0.7,
+                                    model_type='Sequence'):
+    rows = []
+    for pct in early_grid:
+        rows.append({
+            'pct': pct * 100,
+            'R2_Test_Mean': np.mean(AllR2_test[pct]) if AllR2_test[pct] else np.nan,
+            'R2_Test_Std': np.std(AllR2_test[pct]) if AllR2_test[pct] else np.nan,
+            'MAE_Test_Mean': np.mean(AllMAE_test[pct]) if AllMAE_test[pct] else np.nan,
+            'MAE_Test_Std': np.std(AllMAE_test[pct]) if AllMAE_test[pct] else np.nan,
+        })
+    summary_df = pd.DataFrame(rows)
+    summary_df = summary_df.dropna(subset=['R2_Test_Mean', 'MAE_Test_Mean'])
+    if summary_df.empty:
+        print('No early-frame prediction summary data available.')
+        return summary_df
+
+    x = summary_df['pct']
+    good = summary_df[summary_df['R2_Test_Mean'] >= target_r2]
+    if not good.empty:
+        best_row = good.loc[good['MAE_Test_Mean'].idxmin()]
+    else:
+        best_row = summary_df.loc[summary_df['R2_Test_Mean'].idxmax()]
+
+    best_pct = best_row['pct']
+    best_r2 = best_row['R2_Test_Mean']
+    best_mae = best_row['MAE_Test_Mean']
+
+    fig, ax1 = plt.subplots(figsize=(12, 7))
+    ax1.plot(x, summary_df['R2_Test_Mean'], 's-', color='tab:red', label='Test R²')
+    ax1.fill_between(x,
+                     summary_df['R2_Test_Mean'] - summary_df['R2_Test_Std'],
+                     summary_df['R2_Test_Mean'] + summary_df['R2_Test_Std'],
+                     color='tab:red', alpha=0.15)
+    ax1.set_xlabel('Early trajectory used (%)')
+    ax1.set_ylabel('Mean Test R²', color='tab:red')
+    ax1.tick_params(axis='y', labelcolor='tab:red')
+    ax1.set_ylim(-1, 1.05)
+    ax1.grid(True, alpha=0.3)
+
+    ax2 = ax1.twinx()
+    ax2.plot(x, summary_df['MAE_Test_Mean'], 's--', color='tab:red', label='Test MAE')
+    ax2.fill_between(x,
+                     summary_df['MAE_Test_Mean'] - summary_df['MAE_Test_Std'],
+                     summary_df['MAE_Test_Mean'] + summary_df['MAE_Test_Std'],
+                     color='tab:red', alpha=0.12)
+    ax2.set_ylabel('Mean Test MAE', color='tab:red')
+    ax2.tick_params(axis='y', labelcolor='tab:red')
+
+    ax1.axvline(best_pct, color='green', linestyle=':', linewidth=2,
+                label=f'Best early use: {best_pct:.0f}% (R²={best_r2:.3f}, MAE={best_mae:.2f})')
+
+    handles1, labels1 = ax1.get_legend_handles_labels()
+    handles2, labels2 = ax2.get_legend_handles_labels()
+    ax1.legend(handles1 + handles2, labels1 + labels2,
+               loc='upper left', frameon=True, fontsize='medium')
+
+    plt.title(f'{name} ({model_type}): Best Early-Frame Prediction Summary')
+    plt.tight_layout()
+    save_path = os.path.join(SavePlotAdress, f'{name}_EarlyFramePredictionSummary.png')
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    print(f'Early-frame prediction summary plot saved to {save_path}')
+    return best_pct, summary_df
+
+def consensus_params(params_list):
+    """Choose the most frequent hyperparameter value across repeated runs."""
+    if not params_list:
+        raise ValueError("No parameter dictionaries provided.")
+
+    consensus = {}
+    keys = params_list[0].keys()
+
+    for key in keys:
+        values = [params[key] for params in params_list if key in params]
+        consensus[key] = pd.Series(values, dtype='object').mode().iloc[0]
+
+    return consensus
+
+def fit_sequence_model_fixed(X_train, y_train, params, random_state=42):
+    model = MultiOutputRegressor(
+        RandomForestRegressor(random_state=random_state, n_jobs=1),
+        n_jobs=1
+    )
+    model.set_params(**params)
+    model.fit(X_train, y_train)
+    return model
+
+
+def fit_regressor_model_fixed(X_train, y_train, params, random_state=42):
+    model = RandomForestRegressor(random_state=random_state, n_jobs=1)
+    model.set_params(**params)
+    model.fit(X_train, y_train)
+    return model
+
+def find_earliest_predictive_frame(
+    NewData,
+    unbindingTime,
+    allRuns,
+    tuned_params_by_pct,
+    SavePlotAdress,
+    Name,
+    n_runs=5,
+    random_state=42,
+    trainSize=0.8,
+    target_r2=0.7,
+    early_scan_grid=None,
+):
+    """
+    Trains a regressor on 100% of frames (pct=1.0) and then tests how early
+    in the trajectory we can predict unbinding time.
+
+    For each random split:
+      - Train once on 10–100% features
+      - Test on increasing early windows (10%, 15%, ..., 100%)
+      - Plot R² and MAE vs avg frames (same style as predict_total_separation)
+
+    Averaged summary plot is produced after all runs.
+    """
+    if early_scan_grid is None:
+        early_scan_grid = np.arange(0.10, 1.01, 0.05)
+
+    pct_full = 1.0
+
+    # ── Storage ──────────────────────────────────────────────────────────────
+    r2_by_fraction  = {pct: [] for pct in early_scan_grid}
+    mae_by_fraction = {pct: [] for pct in early_scan_grid}
+
+    print("\n" + "="*70)
+    print("FINDING EARLIEST PREDICTIVE FRAME (full-run regressor)")
+    print("="*70)
+
+    for run_idx in range(n_runs):
+        current_rs = random_state + run_idx
+        print(f"\n--- Earliest-frame search: run {run_idx+1}/{n_runs} (rs={current_rs}) ---")
+
+        trainRuns, testRuns = train_test_split(
+            allRuns, train_size=trainSize, random_state=current_rs)
+
+        # ── Train once on FULL run features (10–100%) ─────────────────────────
+        X_Train_full, Y_Train_full, _ = prepare_AggregatedSequence_data_for_regressor(
+            NewData, unbindingTime, trainRuns,
+            startCutoff=0.10,
+            timeframe_fraction=pct_full
+        )
+
+        model = fit_regressor_model_fixed(
+            X_Train_full,
+            Y_Train_full,
+            tuned_params_by_pct[pct_full]['regressor'],
+            random_state=current_rs
+        )
+
+        # ── Per-run performance storage ───────────────────────────────────────
+        run_performance = []
+        run_lengths = NewData.groupby('run_id')['Frame'].max()
+
+        # ── Scan early test windows ───────────────────────────────────────────
+        for scan_pct in early_scan_grid:
+            try:
+                X_Test_early, Y_Test_early, _ = prepare_AggregatedSequence_data_for_regressor(
+                    NewData, unbindingTime, testRuns,
+                    startCutoff=0.10,
+                    timeframe_fraction=scan_pct
+                )
+            except ValueError:
+                print(f"  Skipping scan_pct={scan_pct:.2f} — no valid runs.")
+                continue
+
+            if X_Test_early.empty or Y_Test_early.empty:
+                continue
+
+            # Guard against column mismatch
+            shared_cols = [c for c in X_Train_full.columns if c in X_Test_early.columns]
+            if len(shared_cols) < X_Train_full.shape[1]:
+                print(f"  [Warning] scan_pct={scan_pct:.2f}: "
+                      f"{X_Train_full.shape[1] - len(shared_cols)} missing cols — skipping.")
+                continue
+
+            y_pred = model.predict(X_Test_early[shared_cols])
+            r2  = r2_score(Y_Test_early, y_pred)
+            mae = mean_absolute_error(Y_Test_early, y_pred)
+            avg_frames = (run_lengths[testRuns] * scan_pct).mean()
+
+            r2_by_fraction[scan_pct].append(r2)
+            mae_by_fraction[scan_pct].append(mae)
+            run_performance.append((avg_frames, r2, mae))
+
+            print(f"  scan_pct={scan_pct*100:.0f}%  avg_frames={avg_frames:,.0f}"
+                  f"  R²={r2:.4f}  MAE={mae:.1f}")
+
+        # ── Per-run plot (same style as predict_total_separation) ─────────────
+        perf_df_run = pd.DataFrame(run_performance, columns=['frames', 'r2_score', 'mae_frames'])
+
+        if not perf_df_run.empty:
+            good_run = perf_df_run[perf_df_run['r2_score'] >= target_r2]
+            if not good_run.empty:
+                best_row_run = good_run.loc[good_run['mae_frames'].idxmin()]
+            else:
+                best_row_run = perf_df_run.loc[perf_df_run['r2_score'].idxmax()]
+
+            best_frames_run = best_row_run['frames']
+            best_r2_run     = best_row_run['r2_score']
+            best_mae_run    = best_row_run['mae_frames']
+
+            print(f"\n  Run {run_idx+1} best early frame: {best_frames_run:,.0f} frames"
+                  f"  R²={best_r2_run:.3f}  MAE={best_mae_run:.1f}")
+
+            # ── Plot per-run ──────────────────────────────────────────────────
+            plt.figure(figsize=(9, 5))
+            ax1 = plt.gca()
+
+            line_r2, = ax1.plot(perf_df_run['frames'], perf_df_run['r2_score'],
+                                'o-', color='steelblue', label='R²')
+            ax1.set_xlabel('Average Early Frames')
+            ax1.set_ylabel('R²', color='steelblue')
+            ax1.tick_params(axis='y', labelcolor='steelblue')
+            ax1.set_ylim(-0.1, 1.05)
+            ax1.grid(True, alpha=0.3)
+            ax1.axhline(target_r2, color='green', linestyle='--',
+                        linewidth=1.5, label=f'Target R²={target_r2}')
+
+            ax2 = ax1.twinx()
+            line_mae, = ax2.plot(perf_df_run['frames'], perf_df_run['mae_frames'],
+                                 's--', color='darkorange', label='MAE')
+            ax2.set_ylabel('MAE (frames)', color='darkorange')
+            ax2.tick_params(axis='y', labelcolor='darkorange')
+
+            min_frame_plot = 10
+            if best_frames_run >= min_frame_plot:
+                ax1.axvline(best_frames_run, color='green', linestyle=':',
+                            linewidth=2,
+                            label=f'Best: {best_frames_run:,.0f} frames')
+
+            handles1, labels1 = ax1.get_legend_handles_labels()
+            handles2, labels2 = ax2.get_legend_handles_labels()
+            ax1.legend(handles=handles1 + handles2, labels=labels1 + labels2,
+                       loc='lower center', bbox_to_anchor=(0.45, 0.1),
+                       frameon=True, fancybox=True, shadow=False,
+                       ncol=1, fontsize='large')
+
+            plt.title(f'{Name}: Earliest Predictive Frame\n'
+                      f'Run {run_idx+1} (rs={current_rs}) — '
+                      f'trained on 10–100%, tested on early windows')
+            plt.xlim(left=min_frame_plot)
+            plt.tight_layout()
+
+            run_plot_path = os.path.join(
+                SavePlotAdress,
+                f'{Name}_EarliestPredictiveFrame_run{run_idx+1}_rs{current_rs}.png'
+            )
+            plt.savefig(run_plot_path, dpi=300, bbox_inches='tight')
+            plt.show(block=False)
+            plt.pause(0.001)
+            plt.close()
+
+            print("\n--- Performance per early-frame % ---")
+            print(perf_df_run.round(3).to_string(index=False))
+            print("------------------------------------\n")
+
+    # ── Summarise across all runs ─────────────────────────────────────────────
+    rows = []
+    for scan_pct in early_scan_grid:
+        if not r2_by_fraction[scan_pct]:
+            continue
+        avg_frames_all = (NewData.groupby('run_id')['Frame'].max() * scan_pct).mean()
+        rows.append({
+            'early_pct':  scan_pct * 100,
+            'frames':     avg_frames_all,
+            'r2_mean':    np.mean(r2_by_fraction[scan_pct]),
+            'r2_std':     np.std(r2_by_fraction[scan_pct]),
+            'mae_mean':   np.mean(mae_by_fraction[scan_pct]),
+            'mae_std':    np.std(mae_by_fraction[scan_pct]),
+            'n_runs':     len(r2_by_fraction[scan_pct]),
+        })
+
+    summary_df = pd.DataFrame(rows)
+    summary_df.to_csv(
+        os.path.join(SavePlotAdress, f'{Name}_EarliestPredictiveFrame_Summary.csv'),
+        index=False
+    )
+
+    # ── Find best early fraction across all runs ──────────────────────────────
+    good = summary_df[summary_df['r2_mean'] >= target_r2]
+    if not good.empty:
+        best_row = good.loc[good['mae_mean'].idxmin()]
+        print(f"\n✓ Target R²≥{target_r2} first reached at "
+              f"{best_row['early_pct']:.0f}% ({best_row['frames']:,.0f} avg frames)")
+    else:
+        best_row = summary_df.loc[summary_df['r2_mean'].idxmax()]
+        print(f"\n✗ Target R²={target_r2} never reached. "
+              f"Best at {best_row['early_pct']:.0f}% "
+              f"(R²={best_row['r2_mean']:.3f})")
+
+    print(f"   R²  = {best_row['r2_mean']:.4f} ± {best_row['r2_std']:.4f}")
+    print(f"   MAE = {best_row['mae_mean']:.1f} ± {best_row['mae_std']:.1f} frames")
+
+    best_frames = best_row['frames']
+    best_r2     = best_row['r2_mean']
+    best_mae    = best_row['mae_mean']
+
+    # ── Averaged summary plot (same style as predict_total_separation) ────────
+    plt.figure(figsize=(9, 5))
+    ax1 = plt.gca()
+
+    ax1.plot(summary_df['frames'], summary_df['r2_mean'],
+             'o-', color='steelblue', label='R²')
+    ax1.fill_between(
+        summary_df['frames'],
+        summary_df['r2_mean'] - summary_df['r2_std'],
+        summary_df['r2_mean'] + summary_df['r2_std'],
+        color='steelblue', alpha=0.15
+    )
+    ax1.axhline(target_r2, color='green', linestyle='--',
+                linewidth=1.5, label=f'Target R²={target_r2}')
+    ax1.set_xlabel('Average Early Frames')
+    ax1.set_ylabel('R²', color='steelblue')
+    ax1.tick_params(axis='y', labelcolor='steelblue')
+    ax1.set_ylim(-0.1, 1.05)
+    ax1.grid(True, alpha=0.3)
+
+    ax2 = ax1.twinx()
+    ax2.plot(summary_df['frames'], summary_df['mae_mean'],
+             's--', color='darkorange', label='MAE')
+    ax2.fill_between(
+        summary_df['frames'],
+        summary_df['mae_mean'] - summary_df['mae_std'],
+        summary_df['mae_mean'] + summary_df['mae_std'],
+        color='darkorange', alpha=0.12
+    )
+    ax2.set_ylabel('MAE (frames)', color='darkorange')
+    ax2.tick_params(axis='y', labelcolor='darkorange')
+
+    min_frame_plot = 10
+    if best_frames >= min_frame_plot:
+        ax1.axvline(best_frames, color='green', linestyle=':', linewidth=2,
+                    label=f'Best: {best_frames:,.0f} frames')
+
+    handles1, labels1 = ax1.get_legend_handles_labels()
+    handles2, labels2 = ax2.get_legend_handles_labels()
+    ax1.legend(handles=handles1 + handles2, labels=labels1 + labels2,
+               loc='lower center', bbox_to_anchor=(0.45, 0.1),
+               frameon=True, fancybox=True, shadow=False,
+               ncol=1, fontsize='large')
+
+    plt.title(f'{Name}: Earliest Predictive Frame\n'
+              f'(Regressor trained on 10–100%, tested on early windows)\n'
+              f'Averaged over {n_runs} random splits  ±1 std shaded')
+    plt.xlim(left=min_frame_plot)
+    plt.tight_layout()
+
+    summary_plot_path = os.path.join(
+        SavePlotAdress,
+        f'{Name}_EarliestPredictiveFrame_AveragedSummary.png'
+    )
+    plt.savefig(summary_plot_path, dpi=300, bbox_inches='tight')
+    plt.show(block=False)
+    plt.pause(0.001)
+    plt.close()
+
+    print("\n--- Averaged performance per early-frame % ---")
+    print(summary_df.round(3).to_string(index=False))
+    print("------------------------------------\n")
+
+    return summary_df, best_row
+
+def _split_feature_pair_column(col, pair_order=None):
+    if pair_order is None:
+        pair_order = BasePairs_DNA_RNA_Formet
+
+    for pair in pair_order:
+        suffix = f"_{pair}"
+        if col.endswith(suffix):
+            feature = col[:-len(suffix)]
+            return feature, pair
+
+    return None, None
+
+
+def build_segment_long_data(
+    feature_df_raw,
+    unzip_times,
+    picked_runs,
+    segments=None
+):
+    if segments is None:
+        segments = {
+            '10-30%': (0.10, 0.30),
+            '30-50%': (0.30, 0.50),
+        }
+
+    feature_cols = [c for c in feature_df_raw.columns if c not in ['run_id', 'Frame']]
+
+    col_map = []
+    for col in feature_cols:
+        feature, pair = _split_feature_pair_column(col)
+        if feature is not None:
+            col_map.append((col, feature, pair))
+
+    rows = []
+
+    for run_id in picked_runs:
+        group = (
+            feature_df_raw[feature_df_raw['run_id'] == run_id]
+            .sort_values('Frame')
+            .reset_index(drop=True)
+        )
+
+        sep_frame = unzip_times.get(run_id, np.nan)
+        if pd.isna(sep_frame) or group.empty:
+            continue
+
+        for segment_name, (start_frac, end_frac) in segments.items():
+            start_frame = int(sep_frame * start_frac)
+            end_frame = int(sep_frame * end_frac)
+
+            segment_group = group[
+                (group['Frame'] >= start_frame) &
+                (group['Frame'] <= end_frame)
+            ]
+
+            if segment_group.empty:
+                continue
+
+            for col, feature, pair in col_map:
+                values = pd.to_numeric(segment_group[col], errors='coerce').dropna()
+
+                for value in values:
+                    rows.append({
+                        'run_id': run_id,
+                        'segment': segment_name,
+                        'feature': feature,
+                        'pair': pair,
+                        'value': value,
+                        'start_frac': start_frac,
+                        'end_frac': end_frac,
+                        'start_frame': start_frame,
+                        'end_frame': end_frame,
+                    })
+
+    long_df = pd.DataFrame(rows)
+
+    if long_df.empty:
+        raise ValueError("No segment data was generated.")
+
+    return long_df
+
+
+def compute_segment_difference_statistics(
+    long_df,
+    segment_a='10-30%',
+    segment_b='30-50%'
+):
+    """
+    Computes numerical differences/similarities between two frame segments.
+
+    Outputs one row per feature/base-pair combination.
+    """
+    per_run = (
+        long_df
+        .groupby(['run_id', 'segment', 'feature', 'pair'])['value']
+        .agg(['mean', 'std', 'median', 'min', 'max', 'count'])
+        .reset_index()
+    )
+
+    wide = per_run.pivot_table(
+        index=['run_id', 'feature', 'pair'],
+        columns='segment',
+        values='mean'
+    ).reset_index()
+
+    wide = wide.dropna(subset=[segment_a, segment_b])
+    wide['mean_difference'] = wide[segment_b] - wide[segment_a]
+    wide['abs_mean_difference'] = wide['mean_difference'].abs()
+
+    rows = []
+
+    for (feature, pair), group in wide.groupby(['feature', 'pair']):
+        values_a = long_df[
+            (long_df['feature'] == feature) &
+            (long_df['pair'] == pair) &
+            (long_df['segment'] == segment_a)
+        ]['value'].dropna().values
+
+        values_b = long_df[
+            (long_df['feature'] == feature) &
+            (long_df['pair'] == pair) &
+            (long_df['segment'] == segment_b)
+        ]['value'].dropna().values
+
+        if len(values_a) == 0 or len(values_b) == 0:
+            continue
+
+        mean_a = np.mean(values_a)
+        mean_b = np.mean(values_b)
+        std_a = np.std(values_a, ddof=1)
+        std_b = np.std(values_b, ddof=1)
+
+        pooled_std = np.sqrt((std_a ** 2 + std_b ** 2) / 2)
+        cohens_d = (mean_b - mean_a) / pooled_std if pooled_std > 0 else np.nan
+
+        run_diffs = group['mean_difference'].values
+        paired_std = np.std(run_diffs, ddof=1)
+        paired_effect_size = np.mean(run_diffs) / paired_std if paired_std > 0 else np.nan
+
+        if abs(mean_a) > 1e-12:
+            percent_change = 100 * (mean_b - mean_a) / abs(mean_a)
+        else:
+            percent_change = np.nan
+
+        ks_result = ks_2samp(values_a, values_b)
+        wass_dist = wasserstein_distance(values_a, values_b)
+
+        rows.append({
+            'feature': feature,
+            'pair': pair,
+            'segment_a': segment_a,
+            'segment_b': segment_b,
+            'mean_segment_a': mean_a,
+            'mean_segment_b': mean_b,
+            'mean_difference': mean_b - mean_a,
+            'abs_mean_difference': abs(mean_b - mean_a),
+            'percent_change': percent_change,
+            'cohens_d': cohens_d,
+            'abs_cohens_d': abs(cohens_d) if not np.isnan(cohens_d) else np.nan,
+            'paired_effect_size': paired_effect_size,
+            'abs_paired_effect_size': abs(paired_effect_size) if not np.isnan(paired_effect_size) else np.nan,
+            'ks_statistic': ks_result.statistic,
+            'ks_pvalue': ks_result.pvalue,
+            'wasserstein_distance': wass_dist,
+            'n_values_segment_a': len(values_a),
+            'n_values_segment_b': len(values_b),
+            'replicas': group['run_id'].nunique(),
+        })
+
+    stats_df = pd.DataFrame(rows)
+    stats_df = stats_df.sort_values('abs_paired_effect_size', ascending=False)
+
+    return stats_df, wide
+
+
+def build_pair_change_matrix(stats_df, value_col='paired_effect_size'):
+    """
+    Rows = base pairs.
+    Columns = features.
+    Values = chosen segment-difference statistic.
+    """
+    matrix = stats_df.pivot_table(
+        index='pair',
+        columns='feature',
+        values=value_col
+    )
+
+    matrix = matrix.reindex(BasePairs_DNA_RNA_Formet)
+
+    return matrix
+
+
+def compute_pair_similarity_statistics(stats_df, value_col='paired_effect_size'):
+    """
+    Computes similarity/distance between base pairs using their feature-change profiles.
+    """
+    matrix = build_pair_change_matrix(stats_df, value_col=value_col)
+    matrix = matrix.fillna(0)
+
+    # Standardize columns so features with large units do not dominate.
+    standardized = (matrix - matrix.mean(axis=0)) / matrix.std(axis=0).replace(0, np.nan)
+    standardized = standardized.fillna(0)
+
+    pair_names = standardized.index.tolist()
+    values = standardized.values
+
+    rows = []
+
+    for i, pair_i in enumerate(pair_names):
+        for j, pair_j in enumerate(pair_names):
+            if j <= i:
+                continue
+
+            vec_i = values[i]
+            vec_j = values[j]
+
+            euclidean = np.linalg.norm(vec_i - vec_j)
+            manhattan = np.sum(np.abs(vec_i - vec_j))
+
+            denom = np.linalg.norm(vec_i) * np.linalg.norm(vec_j)
+            cosine_similarity = np.dot(vec_i, vec_j) / denom if denom > 0 else np.nan
+            cosine_distance = 1 - cosine_similarity if not np.isnan(cosine_similarity) else np.nan
+
+            pearson_corr = np.corrcoef(vec_i, vec_j)[0, 1] if np.std(vec_i) > 0 and np.std(vec_j) > 0 else np.nan
+            spearman_corr = spearmanr(vec_i, vec_j).correlation
+
+            rows.append({
+                'pair_1': pair_i,
+                'pair_2': pair_j,
+                'euclidean_distance': euclidean,
+                'manhattan_distance': manhattan,
+                'cosine_similarity': cosine_similarity,
+                'cosine_distance': cosine_distance,
+                'pearson_correlation': pearson_corr,
+                'spearman_correlation': spearman_corr,
+            })
+
+    similarity_df = pd.DataFrame(rows)
+
+    return similarity_df, standardized
+
+
+def compute_endpoint_frame_statistics(
+    long_df,
+    ordered_segments=None
+):
+    """
+    Computes endpoint/frame trend measures across several segments.
+
+    Useful if you later use more segments, e.g.
+    10-30%, 30-50%, 50-70%, 70-90%.
+    """
+    if ordered_segments is None:
+        ordered_segments = sorted(long_df['segment'].unique())
+
+    segment_midpoints = {}
+
+    for segment in ordered_segments:
+        seg_df = long_df[long_df['segment'] == segment]
+        segment_midpoints[segment] = seg_df[['start_frac', 'end_frac']].mean().mean()
+
+    summary = (
+        long_df
+        .groupby(['run_id', 'segment', 'feature', 'pair'])['value']
+        .mean()
+        .reset_index(name='segment_mean')
+    )
+
+    rows = []
+
+    for (run_id, feature, pair), group in summary.groupby(['run_id', 'feature', 'pair']):
+        group = group[group['segment'].isin(ordered_segments)].copy()
+
+        if len(group) < 2:
+            continue
+
+        group['segment_x'] = group['segment'].map(segment_midpoints)
+        group = group.sort_values('segment_x')
+
+        x = group['segment_x'].values
+        y = group['segment_mean'].values
+
+        slope = np.polyfit(x, y, 1)[0] if len(x) >= 2 else np.nan
+        auc = np.trapezoid(y, x)
+
+        diffs = np.diff(y)
+        increasing_fraction = np.mean(diffs > 0) if len(diffs) > 0 else np.nan
+        decreasing_fraction = np.mean(diffs < 0) if len(diffs) > 0 else np.nan
+
+        if abs(y[0]) > 1e-12:
+            early_late_ratio = y[-1] / y[0]
+        else:
+            early_late_ratio = np.nan
+
+        rows.append({
+            'run_id': run_id,
+            'feature': feature,
+            'pair': pair,
+            'trend_slope': slope,
+            'area_under_curve': auc,
+            'monotonic_increase_fraction': increasing_fraction,
+            'monotonic_decrease_fraction': decreasing_fraction,
+            'early_late_ratio': early_late_ratio,
+            'first_segment_mean': y[0],
+            'last_segment_mean': y[-1],
+            'last_minus_first': y[-1] - y[0],
+        })
+
+    endpoint_df = pd.DataFrame(rows)
+
+    endpoint_summary = (
+        endpoint_df
+        .groupby(['feature', 'pair'])
+        .agg(
+            mean_trend_slope=('trend_slope', 'mean'),
+            mean_area_under_curve=('area_under_curve', 'mean'),
+            mean_monotonic_increase_fraction=('monotonic_increase_fraction', 'mean'),
+            mean_monotonic_decrease_fraction=('monotonic_decrease_fraction', 'mean'),
+            mean_early_late_ratio=('early_late_ratio', 'mean'),
+            mean_last_minus_first=('last_minus_first', 'mean'),
+            n_runs=('run_id', 'nunique')
+        )
+        .reset_index()
+    )
+
+    return endpoint_df, endpoint_summary
+
+
+def plot_stat_heatmap(
+    stats_df,
+    save_path,
+    value_col,
+    title,
+    cmap='coolwarm',
+    center=0
+):
+    matrix = build_pair_change_matrix(stats_df, value_col=value_col)
+
+    plt.figure(figsize=(12, 8))
+    sns.heatmap(
+        matrix,
+        cmap=cmap,
+        center=center,
+        annot=True,
+        fmt='.2f',
+        linewidths=0.5,
+        cbar_kws={'label': value_col}
+    )
+
+    plt.title(title, fontsize=TitleFontSize)
+    plt.xlabel('Feature', fontsize=axisFontSize)
+    plt.ylabel('Base pair', fontsize=axisFontSize)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close()
+
+    print(f"Saved heatmap: {save_path}")
+
+
+def plot_pair_similarity_clustermap(
+    standardized_pair_matrix,
+    save_path,
+    title='Base-Pair Similarity Clustering'
+):
+    if standardized_pair_matrix.empty:
+        print("Skipping clustermap because matrix is empty.")
+        return
+
+    n_rows, n_cols = standardized_pair_matrix.shape
+
+    if n_rows < 2:
+        print("Skipping clustermap because fewer than 2 base pairs are available.")
+        return
+
+    row_cluster = n_rows >= 2
+    col_cluster = n_cols >= 2
+
+    g = sns.clustermap(
+        standardized_pair_matrix,
+        cmap='coolwarm',
+        center=0,
+        figsize=(12, 10),
+        linewidths=0.5,
+        method='average',
+        metric='euclidean',
+        row_cluster=row_cluster,
+        col_cluster=col_cluster
+    )
+
+    g.fig.suptitle(title, fontsize=TitleFontSize)
+    g.fig.tight_layout()
+    g.fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(g.fig)
+
+    print(f"Saved pair similarity clustermap: {save_path}")
+
+
+def plot_top_segment_boxplots(
+    long_df,
+    stats_df,
+    save_path,
+    ranking_col='abs_paired_effect_size',
+    top_n=12,
+    segment_a='10-30%',
+    segment_b='30-50%'
+):
+    top_items = stats_df.sort_values(ranking_col, ascending=False).head(top_n)[['feature', 'pair']]
+
+    selected = long_df.merge(
+        top_items,
+        on=['feature', 'pair'],
+        how='inner'
+    )
+
+    selected = selected[selected['segment'].isin([segment_a, segment_b])].copy()
+    selected['feature_pair'] = selected['feature'] + '_' + selected['pair']
+
+    plt.figure(figsize=(16, max(7, top_n * 0.45)))
+    sns.boxplot(
+        data=selected,
+        x='value',
+        y='feature_pair',
+        hue='segment',
+        palette=['tab:blue', 'tab:red'],
+        showfliers=False
+    )
+
+    plt.title(f'Top {top_n} Changing Feature/Base-Pair Distributions', fontsize=TitleFontSize)
+    plt.xlabel('Raw feature value', fontsize=axisFontSize)
+    plt.ylabel('Feature and base pair', fontsize=axisFontSize)
+    plt.grid(True, axis='x', alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close()
+
+    print(f"Saved top segment boxplots: {save_path}")
+
+
+def run_full_descriptive_statistics_analysis(
+    NewData,
+    unbindingTime,
+    SavePlotAdress,
+    Name,
+    picked_runs=None,
+    segments=None
+):
+    """
+    Full descriptive-statistics analysis.
+
+    No model is trained.
+
+    Measures produced:
+    - mean difference
+    - percent change
+    - Cohen's d
+    - paired effect size
+    - KS statistic
+    - Wasserstein distance
+    - pairwise Pearson/Spearman/cosine/Euclidean/Manhattan similarities
+    - endpoint/frame trend measures
+    """
+    if picked_runs is None:
+        picked_runs = NewData['run_id'].unique()
+
+    if segments is None:
+        segments = {
+            '10-30%': (0.10, 0.30),
+            '30-50%': (0.30, 0.50),
+        }
+
+    analysis_folder = os.path.join(SavePlotAdress, 'DescriptiveStatisticsAnalysis')
+    os.makedirs(analysis_folder, exist_ok=True)
+
+    long_df = build_segment_long_data(
+        feature_df_raw=NewData,
+        unzip_times=unbindingTime,
+        picked_runs=picked_runs,
+        segments=segments
+    )
+
+    segment_names = list(segments.keys())
+    segment_a = segment_names[0]
+    segment_b = segment_names[1]
+
+    stats_df, paired_wide_df = compute_segment_difference_statistics(
+        long_df,
+        segment_a=segment_a,
+        segment_b=segment_b
+    )
+
+    similarity_df, standardized_pair_matrix = compute_pair_similarity_statistics(
+        stats_df,
+        value_col='paired_effect_size'
+    )
+
+    endpoint_df, endpoint_summary_df = compute_endpoint_frame_statistics(
+        long_df,
+        ordered_segments=segment_names
+    )
+
+    # ====================== Save CSVs ======================
+    long_csv = os.path.join(analysis_folder, f'{Name}_LongSegmentValues.csv')
+    stats_csv = os.path.join(analysis_folder, f'{Name}_SegmentDifferenceStatistics.csv')
+    paired_csv = os.path.join(analysis_folder, f'{Name}_PairedRunSegmentMeans.csv')
+    similarity_csv = os.path.join(analysis_folder, f'{Name}_BasePairSimilarityStatistics.csv')
+    endpoint_csv = os.path.join(analysis_folder, f'{Name}_EndpointTrendStatistics_PerRun.csv')
+    endpoint_summary_csv = os.path.join(analysis_folder, f'{Name}_EndpointTrendStatistics_Summary.csv')
+
+    long_df.to_csv(long_csv, index=False)
+    stats_df.to_csv(stats_csv, index=False)
+    paired_wide_df.to_csv(paired_csv, index=False)
+    similarity_df.to_csv(similarity_csv, index=False)
+    endpoint_df.to_csv(endpoint_csv, index=False)
+    endpoint_summary_df.to_csv(endpoint_summary_csv, index=False)
+
+    # ====================== Heatmaps ======================
+    plot_stat_heatmap(
+        stats_df,
+        os.path.join(analysis_folder, f'{Name}_MeanDifferenceHeatmap.png'),
+        value_col='mean_difference',
+        title=f'{Name}: Mean Difference ({segment_b} minus {segment_a})',
+        cmap='coolwarm',
+        center=0
+    )
+
+    plot_stat_heatmap(
+        stats_df,
+        os.path.join(analysis_folder, f'{Name}_PairedEffectSizeHeatmap.png'),
+        value_col='paired_effect_size',
+        title=f'{Name}: Paired Effect Size ({segment_b} minus {segment_a})',
+        cmap='coolwarm',
+        center=0
+    )
+
+    plot_stat_heatmap(
+        stats_df,
+        os.path.join(analysis_folder, f'{Name}_CohensDHeatmap.png'),
+        value_col='cohens_d',
+        title=f'{Name}: Cohen d ({segment_b} minus {segment_a})',
+        cmap='coolwarm',
+        center=0
+    )
+
+    plot_stat_heatmap(
+        stats_df,
+        os.path.join(analysis_folder, f'{Name}_KSStatisticHeatmap.png'),
+        value_col='ks_statistic',
+        title=f'{Name}: KS Statistic Between Segments',
+        cmap='viridis',
+        center=None
+    )
+
+    plot_stat_heatmap(
+        stats_df,
+        os.path.join(analysis_folder, f'{Name}_WassersteinDistanceHeatmap.png'),
+        value_col='wasserstein_distance',
+        title=f'{Name}: Wasserstein Distance Between Segments',
+        cmap='viridis',
+        center=None
+    )
+
+    # ====================== Pair similarity clustering ======================
+    plot_pair_similarity_clustermap(
+        standardized_pair_matrix,
+        os.path.join(analysis_folder, f'{Name}_BasePairSimilarityClustermap.png'),
+        title=f'{Name}: Base-Pair Similarity by Segment-Change Profile'
+    )
+
+    # ====================== Top distribution changes ======================
+    plot_top_segment_boxplots(
+        long_df,
+        stats_df,
+        os.path.join(analysis_folder, f'{Name}_TopChangingDistributions.png'),
+        ranking_col='abs_paired_effect_size',
+        top_n=12,
+        segment_a=segment_a,
+        segment_b=segment_b
+    )
+
+    print("\nTop descriptive statistics signals:")
+    print(
+        stats_df[
+            [
+                'feature',
+                'pair',
+                'mean_segment_a',
+                'mean_segment_b',
+                'mean_difference',
+                'percent_change',
+                'cohens_d',
+                'paired_effect_size',
+                'ks_statistic',
+                'wasserstein_distance',
+                'replicas',
+            ]
+        ].head(20).round(4).to_string(index=False)
+    )
+
+    plot_top_ranked_descriptive_signals(
+        stats_df,
+        os.path.join(analysis_folder, f'{Name}_TopRankedSignals_Barplot.png'),
+        ranking_col='abs_paired_effect_size',
+        value_col='paired_effect_size',
+        top_n=20,
+        title=f'{Name}: Strongest Changes from {segment_a} to {segment_b}'
+    )
+
+    plot_feature_level_summary(
+        stats_df,
+        os.path.join(analysis_folder, f'{Name}_FeatureLevelSignalSummary.png'),
+        value_col='abs_paired_effect_size',
+        title=f'{Name}: Which Features Carry the Strongest Segment Signal?'
+    )
+
+    plot_base_pair_level_summary(
+        stats_df,
+        os.path.join(analysis_folder, f'{Name}_BasePairLevelSignalSummary.png'),
+        value_col='abs_paired_effect_size',
+        title=f'{Name}: Which Base Pairs Carry the Strongest Segment Signal?'
+    )
+
+    plot_signal_direction_counts(
+        stats_df,
+        os.path.join(analysis_folder, f'{Name}_SignalDirectionCounts.png'),
+        value_col='paired_effect_size',
+        threshold=0.2,
+        title=f'{Name}: Direction of Changes from {segment_a} to {segment_b}'
+    )
+
+    plot_top_feature_pair_trajectories(
+        NewData,
+        unbindingTime,
+        stats_df,
+        os.path.join(analysis_folder, f'{Name}_TopSignalTrajectories.png'),
+        picked_runs=picked_runs,
+        top_n=6,
+        ranking_col='abs_paired_effect_size'
+    )
+    
+    print(f"\nDescriptive statistics analysis saved in:\n{analysis_folder}")
+    
+
+    return {
+        'long_df': long_df,
+        'segment_stats_df': stats_df,
+        'paired_wide_df': paired_wide_df,
+        'pair_similarity_df': similarity_df,
+        'standardized_pair_matrix': standardized_pair_matrix,
+        'endpoint_df': endpoint_df,
+        'endpoint_summary_df': endpoint_summary_df,
+    }
+def plot_top_ranked_descriptive_signals(
+    stats_df,
+    save_path,
+    ranking_col='abs_paired_effect_size',
+    value_col='paired_effect_size',
+    top_n=20,
+    title='Top Descriptive Signals'
+):
+    plot_df = stats_df.sort_values(ranking_col, ascending=False).head(top_n).copy()
+    plot_df['feature_pair'] = plot_df['feature'] + '_' + plot_df['pair']
+
+    colors = ['tab:red' if v > 0 else 'tab:blue' for v in plot_df[value_col]]
+
+    plt.figure(figsize=(12, max(7, top_n * 0.35)))
+    plt.barh(plot_df['feature_pair'][::-1], plot_df[value_col][::-1], color=colors[::-1], alpha=0.85)
+    plt.axvline(0, color='black', linewidth=1)
+    plt.xlabel(value_col, fontsize=axisFontSize)
+    plt.ylabel('Feature and base pair', fontsize=axisFontSize)
+    plt.title(title, fontsize=TitleFontSize)
+    plt.grid(True, axis='x', alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close()
+
+    print(f"Top ranked descriptive signals plot saved to {save_path}")
+
+
+def plot_feature_level_summary(
+    stats_df,
+    save_path,
+    value_col='abs_paired_effect_size',
+    title='Feature-Level Signal Summary'
+):
+    feature_summary = (
+        stats_df
+        .groupby('feature')
+        .agg(
+            mean_signal=(value_col, 'mean'),
+            max_signal=(value_col, 'max'),
+            median_signal=(value_col, 'median')
+        )
+        .reset_index()
+        .sort_values('mean_signal', ascending=False)
+    )
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    sns.barplot(
+        data=feature_summary,
+        x='mean_signal',
+        y='feature',
+        color='tab:purple',
+        ax=ax
+    )
+
+    ax.set_title(title, fontsize=TitleFontSize)
+    ax.set_xlabel(f'Mean {value_col} across base pairs', fontsize=axisFontSize)
+    ax.set_ylabel('Feature', fontsize=axisFontSize)
+    ax.grid(True, axis='x', alpha=0.3)
+    plt.tight_layout()
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Feature-level summary plot saved to {save_path}")
+
+
+def plot_base_pair_level_summary(
+    stats_df,
+    save_path,
+    value_col='abs_paired_effect_size',
+    title='Base-Pair-Level Signal Summary'
+):
+    pair_summary = (
+        stats_df
+        .groupby('pair')
+        .agg(
+            mean_signal=(value_col, 'mean'),
+            total_signal=(value_col, 'sum'),
+            max_signal=(value_col, 'max'),
+            median_signal=(value_col, 'median'),
+            n_features=('feature', 'nunique')
+        )
+        .reset_index()
+    )
+
+    pair_summary['pair'] = pd.Categorical(
+        pair_summary['pair'],
+        categories=BasePairs_DNA_RNA_Formet,
+        ordered=True
+    )
+    pair_summary = pair_summary.sort_values('pair')
+
+    pair_feature_summary = (
+        stats_df
+        .groupby(['pair', 'feature'])
+        .agg(
+            feature_signal=(value_col, 'mean')
+        )
+        .reset_index()
+    )
+
+    pair_feature_summary['pair'] = pd.Categorical(
+        pair_feature_summary['pair'],
+        categories=BasePairs_DNA_RNA_Formet,
+        ordered=True
+    )
+    pair_feature_summary = pair_feature_summary.sort_values(['pair', 'feature'])
+
+    fig, axes = plt.subplots(
+        3,
+        1,
+        figsize=(16, 18),
+        gridspec_kw={'height_ratios': [1, 1, 1.6]}
+    )
+
+    # ====================== Row 1: mean signal per available feature ======================
+    sns.barplot(
+        data=pair_summary,
+        x='pair',
+        y='mean_signal',
+        color='tab:green',
+        ax=axes[0]
+    )
+
+    axes[0].set_title(
+        f'{title}\nMean Signal per Available Feature',
+        fontsize=TitleFontSize
+    )
+    axes[0].set_xlabel('')
+    axes[0].set_ylabel(f'Mean {value_col}', fontsize=axisFontSize)
+    axes[0].grid(True, axis='y', alpha=0.3)
+    axes[0].tick_params(axis='x', rotation=45)
+
+    for idx, row in pair_summary.reset_index(drop=True).iterrows():
+        axes[0].text(
+            idx,
+            row['mean_signal'],
+            f"n={int(row['n_features'])}",
+            ha='center',
+            va='bottom',
+            fontsize=9
+        )
+
+    # ====================== Row 2: total signal across available features ======================
+    sns.barplot(
+        data=pair_summary,
+        x='pair',
+        y='total_signal',
+        color='tab:orange',
+        ax=axes[1]
+    )
+
+    axes[1].set_title(
+        'Total Signal Across Available Features',
+        fontsize=TitleFontSize
+    )
+    axes[1].set_xlabel('')
+    axes[1].set_ylabel(f'Total {value_col}', fontsize=axisFontSize)
+    axes[1].grid(True, axis='y', alpha=0.3)
+    axes[1].tick_params(axis='x', rotation=45)
+
+    for idx, row in pair_summary.reset_index(drop=True).iterrows():
+        axes[1].text(
+            idx,
+            row['total_signal'],
+            f"n={int(row['n_features'])}",
+            ha='center',
+            va='bottom',
+            fontsize=9
+        )
+
+    # ====================== Row 3: feature-specific signal within each base pair ======================
+    sns.barplot(
+        data=pair_feature_summary,
+        x='pair',
+        y='feature_signal',
+        hue='feature',
+        ax=axes[2]
+    )
+
+    axes[2].set_title(
+        'Feature-Specific Signal Within Each Base Pair',
+        fontsize=TitleFontSize
+    )
+    axes[2].set_xlabel('Base pair', fontsize=axisFontSize)
+    axes[2].set_ylabel(f'{value_col}', fontsize=axisFontSize)
+    axes[2].grid(True, axis='y', alpha=0.3)
+    axes[2].tick_params(axis='x', rotation=45)
+    axes[2].legend(
+        title='Feature',
+        fontsize=11,
+        title_fontsize=12,
+        loc='upper right'
+    )
+
+    plt.tight_layout()
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Base-pair-level summary plot saved to {save_path}")
+
+def plot_signal_direction_counts(
+    stats_df,
+    save_path,
+    value_col='paired_effect_size',
+    threshold=0.2,
+    title='Direction of Segment Changes'
+):
+    df = stats_df.copy()
+
+    df['direction'] = 'small/no change'
+    df.loc[df[value_col] > threshold, 'direction'] = 'higher in 30-50%'
+    df.loc[df[value_col] < -threshold, 'direction'] = 'lower in 30-50%'
+
+    feature_order = sorted(df['feature'].unique())
+
+    direction_order = [
+        'higher in 30-50%',
+        'lower in 30-50%',
+        'small/no change'
+    ]
+
+    direction_colors = {
+        'higher in 30-50%': 'tab:red',
+        'lower in 30-50%': 'tab:blue',
+        'small/no change': 'gray'
+    }
+
+    count_df = (
+        df.groupby(['feature', 'direction'])
+        .size()
+        .reset_index(name='count')
+    )
+
+    pair_label_df = (
+        df[df['direction'] != 'small/no change']
+        .groupby(['feature', 'direction'])['pair']
+        .apply(lambda pairs: "\n".join([str(p) for p in pairs]))
+        .reset_index(name='pair_labels')
+    )
+
+    count_lookup = {
+        (row['feature'], row['direction']): int(row['count'])
+        for _, row in count_df.iterrows()
+    }
+
+    label_lookup = {
+        (row['feature'], row['direction']): row['pair_labels']
+        for _, row in pair_label_df.iterrows()
+    }
+
+    fig, ax = plt.subplots(figsize=(16, 10))
+
+    x_positions = np.arange(len(feature_order))
+    bar_width = 0.22
+
+    for feature_idx, feature in enumerate(feature_order):
+        nonzero_directions = [
+            direction
+            for direction in direction_order
+            if count_lookup.get((feature, direction), 0) > 0
+        ]
+
+        n_bars = len(nonzero_directions)
+
+        if n_bars == 0:
+            continue
+
+        offsets = (np.arange(n_bars) - (n_bars - 1) / 2) * bar_width
+
+        for offset, direction in zip(offsets, nonzero_directions):
+            count = count_lookup.get((feature, direction), 0)
+            x = x_positions[feature_idx] + offset
+
+            ax.bar(
+                x,
+                count,
+                width=bar_width * 0.95,
+                color=direction_colors[direction],
+                alpha=0.85,
+                label=direction
+            )
+
+            if direction != 'small/no change':
+                label = label_lookup.get((feature, direction), '')
+
+                if isinstance(label, str) and label.strip():
+                    ax.text(
+                        x,
+                        count + 0.15,
+                        label,
+                        ha='center',
+                        va='bottom',
+                        fontsize=13
+                    )
+
+    # Build clean legend with no duplicates.
+    handles = [
+        plt.Rectangle((0, 0), 1, 1, color=direction_colors[d], alpha=0.85)
+        for d in direction_order
+    ]
+    ax.legend(handles, direction_order, title='direction', loc='upper right', fontsize=TitleFontSize, title_fontsize=TitleFontSize)
+
+    max_count = max(count_lookup.values()) if count_lookup else 1
+
+    ax.set_title(title, fontsize=TitleFontSize)
+    ax.set_xlabel('Feature', fontsize=TitleFontSize)
+    ax.set_ylabel('Number of base pairs', fontsize=TitleFontSize)
+    ax.set_xticks(x_positions)
+    ax.set_xticklabels(feature_order, rotation=30, ha='right', fontsize=TitleFontSize)
+    ax.set_ylim(0, 11.5)
+    ax.set_yticks(np.arange(0, 11, 1))
+    ax.grid(True, axis='y', alpha=0.3)
+
+    plt.tight_layout()
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Signal direction count plot saved to {save_path}")
+
+def plot_top_feature_pair_trajectories(
+    NewData,
+    unbindingTime,
+    stats_df,
+    save_path,
+    picked_runs=None,
+    top_n=6,
+    ranking_col='abs_paired_effect_size'
+):
+    """
+    Shows normalized time trajectories for the strongest feature/base-pair signals.
+    This helps interpret why a heatmap cell is strong.
+    """
+    if picked_runs is None:
+        picked_runs = NewData['run_id'].unique()
+
+    top_items = stats_df.sort_values(ranking_col, ascending=False).head(top_n)[['feature', 'pair']]
+    rows = []
+
+    for _, item in top_items.iterrows():
+        feature = item['feature']
+        pair = item['pair']
+        col = f'{feature}_{pair}'
+
+        if col not in NewData.columns:
+            continue
+
+        for run_id in picked_runs:
+            group = NewData[NewData['run_id'] == run_id].sort_values('Frame').copy()
+            sep_frame = unbindingTime.get(run_id, np.nan)
+
+            if pd.isna(sep_frame) or group.empty:
+                continue
+
+            group = group[group['Frame'] <= sep_frame].copy()
+            group['progress_pct'] = group['Frame'] / sep_frame * 100
+            group['feature_pair'] = f'{feature}_{pair}'
+            group['value'] = pd.to_numeric(group[col], errors='coerce')
+
+            rows.append(group[['run_id', 'progress_pct', 'feature_pair', 'value']])
+
+    if not rows:
+        print("No trajectory data to plot.")
+        return
+
+    plot_df = pd.concat(rows, ignore_index=True).dropna()
+
+    fig, ax = plt.subplots(figsize=(14, max(7, top_n * 1.1)))
+    sns.lineplot(
+        data=plot_df,
+        x='progress_pct',
+        y='value',
+        hue='feature_pair',
+        estimator='mean',
+        errorbar='sd',
+        ax=ax
+    )
+
+    ax.axvspan(10, 30, color='tab:blue', alpha=0.12, label='10-30%')
+    ax.axvspan(30, 50, color='tab:red', alpha=0.10, label='30-50%')
+    ax.set_xlim(0, 60)
+    ax.set_title('Average Trajectories for Top Descriptive Signals', fontsize=TitleFontSize)
+    ax.set_xlabel('Trajectory progress to unbinding (%)', fontsize=axisFontSize)
+    ax.set_ylabel('Feature value', fontsize=axisFontSize)
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Top feature-pair trajectories plot saved to {save_path}")
+
+def filter_wide_data_by_features(NewData, keep_features):
+    """
+    Keep run_id, Frame, and only columns whose feature prefix is in keep_features.
+
+    Example columns:
+      hbond_G1C20
+      opening_G1C20
+      twist_G1C20
+    """
+    keep_cols = ['run_id', 'Frame']
+
+    for col in NewData.columns:
+        if col in keep_cols:
+            continue
+
+        feature, pair = _split_feature_pair_column(col)
+
+        if feature in keep_features:
+            keep_cols.append(col)
+
+    filtered = NewData[keep_cols].copy()
+
+    if len(keep_cols) <= 2:
+        raise ValueError(f"No columns found for keep_features={keep_features}")
+
+    return filtered
+
+#
+def plot_base_pair_signal_stacked_summary( 
+    stats_df,
+    save_path,
+    value_col='abs_paired_effect_size',
+    title='Base-Pair Segment Signal Summary'
+):
+    df = stats_df.copy()
+
+    df['pair'] = pd.Categorical(
+        df['pair'],
+        categories=BasePairs_DNA_RNA_Formet,
+        ordered=True
+    )
+
+    pair_order = BasePairs_DNA_RNA_Formet
+
+    # ====================== Row 1: hbond only ======================
+    hbond_df = df[df['feature'] == 'hbond'].copy()
+
+    hbond_summary = (
+        hbond_df
+        .groupby('pair', observed=False)
+        .agg(hbond_signal=(value_col, 'sum'))
+        .reset_index()
+    )
+
+    hbond_summary['pair'] = pd.Categorical(
+        hbond_summary['pair'],
+        categories=pair_order,
+        ordered=True
+    )
+    hbond_summary = hbond_summary.sort_values('pair')
+
+    # ====================== Row 2: all except hbond ======================
+    structural_df = df[df['feature'] != 'hbond'].copy()
+
+    structural_summary = (
+        structural_df
+        .groupby('pair', observed=False)
+        .agg(
+            structural_total_signal=(value_col, 'sum'),
+            n_structural_features=('feature', 'nunique')
+        )
+        .reset_index()
+    )
+
+    structural_summary['pair'] = pd.Categorical(
+        structural_summary['pair'],
+        categories=pair_order,
+        ordered=True
+    )
+    structural_summary = structural_summary.sort_values('pair')
+
+    # ====================== Row 3: all features total ======================
+    all_summary = (
+        df
+        .groupby('pair', observed=False)
+        .agg(
+            all_total_signal=(value_col, 'sum'),
+            n_all_features=('feature', 'nunique')
+        )
+        .reset_index()
+    )
+
+    all_summary['pair'] = pd.Categorical(
+        all_summary['pair'],
+        categories=pair_order,
+        ordered=True
+    )
+    all_summary = all_summary.sort_values('pair')
+
+    # ====================== Row 4: feature-specific all features ======================
+    feature_summary = (
+        df
+        .groupby(['pair', 'feature'], observed=False)
+        .agg(feature_signal=(value_col, 'mean'))
+        .reset_index()
+    )
+
+    feature_summary['pair'] = pd.Categorical(
+        feature_summary['pair'],
+        categories=pair_order,
+        ordered=True
+    )
+    feature_summary = feature_summary.sort_values(['pair', 'feature'])
+
+    fig, axes = plt.subplots(
+        4,
+        1,
+        figsize=(17, 22),
+        gridspec_kw={'height_ratios': [1, 1, 1, 1.8]},
+        sharex=False
+    )
+
+    # ====================== Plot row 1 ======================
+    sns.barplot(
+        data=hbond_summary,
+        x='pair',
+        y='hbond_signal',
+        color='tab:blue',
+        ax=axes[0]
+    )
+    axes[0].set_title('Hbond-Only Signal', fontsize=TitleFontSize)
+    axes[0].set_xlabel('')
+    axes[0].set_ylabel(f'Hbond {value_col}', fontsize=axisFontSize)
+    axes[0].grid(True, axis='y', alpha=0.3)
+    axes[0].tick_params(axis='x', rotation=45)
+
+    # ====================== Plot row 2 ======================
+    sns.barplot(
+        data=structural_summary,
+        x='pair',
+        y='structural_total_signal',
+        color='tab:green',
+        ax=axes[1]
+    )
+    axes[1].set_title('Total Signal Across Structural Features Only (excluding hbond)', fontsize=TitleFontSize)
+    axes[1].set_xlabel('')
+    axes[1].set_ylabel(f'Total {value_col}', fontsize=axisFontSize)
+    axes[1].grid(True, axis='y', alpha=0.3)
+    axes[1].tick_params(axis='x', rotation=45)
+
+    for idx, row in structural_summary.reset_index(drop=True).iterrows():
+        if row['structural_total_signal'] > 0:
+            axes[1].text(
+                idx,
+                row['structural_total_signal'],
+                f"n={int(row['n_structural_features'])}",
+                ha='center',
+                va='bottom',
+                fontsize=9
+            )
+
+    # ====================== Plot row 3 ======================
+    sns.barplot(
+        data=all_summary,
+        x='pair',
+        y='all_total_signal',
+        color='tab:orange',
+        ax=axes[2]
+    )
+    axes[2].set_title('Total Signal Across All Available Features', fontsize=TitleFontSize)
+    axes[2].set_xlabel('')
+    axes[2].set_ylabel(f'Total {value_col}', fontsize=axisFontSize)
+    axes[2].grid(True, axis='y', alpha=0.3)
+    axes[2].tick_params(axis='x', rotation=45)
+
+    for idx, row in all_summary.reset_index(drop=True).iterrows():
+        if row['all_total_signal'] > 0:
+            axes[2].text(
+                idx,
+                row['all_total_signal'],
+                f"n={int(row['n_all_features'])}",
+                ha='center',
+                va='bottom',
+                fontsize=9
+            )
+
+    # ====================== Plot row 4 ======================
+    sns.barplot(
+        data=feature_summary,
+        x='pair',
+        y='feature_signal',
+        hue='feature',
+        ax=axes[3]
+    )
+    axes[3].set_title('Feature-Specific Signal Within Each Base Pair (All Features)', fontsize=TitleFontSize)
+    axes[3].set_xlabel('Base pair', fontsize=axisFontSize)
+    axes[3].set_ylabel(value_col, fontsize=axisFontSize)
+    axes[3].grid(True, axis='y', alpha=0.3)
+    axes[3].tick_params(axis='x', rotation=45)
+    axes[3].legend(
+        title='Feature',
+        fontsize=11,
+        title_fontsize=12,
+        loc='upper right'
+    )
+
+    fig.suptitle(title, fontsize=TitleFontSize + 3, y=0.995)
+    plt.tight_layout(rect=[0, 0, 1, 0.985])
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Stacked base-pair signal summary plot saved to {save_path}")
+    
+# This function prepares data for regression to predict the early signal frame using aggregated features from the early part of the trajectory.
+def prepare_AggregatedEarlySignal_data_for_regressor(
+    feature_df_raw,
+    unzip_times,
+    PickedRuns,
+    startCutoff=0.0,
+    timeframe_fraction=1.0
+):
+    print("\nPreparing early-signal regressor data using full frames...")
+
+    feature_cols = [col for col in feature_df_raw.columns if col not in ['run_id', 'Frame']]
+    bond_cols = [col for col in feature_cols if col.startswith('hbond_')]
+
+    if len(bond_cols) != 10:
+        bond_cols = feature_cols[:10]
+
+    agg_funcs = ['mean', 'std', 'max', 'min']
+    final_agg_cols = [f'{col}_{stat}' for col in feature_cols for stat in agg_funcs]
+
+    rows = []
+    run_ids = []
+
+    for run_id in PickedRuns:
+        group = (
+            feature_df_raw[feature_df_raw['run_id'] == run_id]
+            .sort_values('Frame')
+            .reset_index(drop=True)
+        )
+
+        sep_frame = unzip_times.get(run_id, np.nan)
+
+        if pd.isna(sep_frame) or group.empty:
+            continue
+
+        full_group = group[group['Frame'] <= sep_frame].copy()
+
+        first_permanent = {}
+
+        for col in bond_cols:
+            values = full_group[col].fillna(0).values
+
+            nonzero_idx = np.where(values > 0)[0]
+
+            if len(nonzero_idx) == 0:
+                first_permanent[col] = full_group['Frame'].iloc[0]
+            elif nonzero_idx[-1] == len(values) - 1:
+                first_permanent[col] = full_group['Frame'].iloc[-1]
+            else:
+                first_permanent[col] = full_group['Frame'].iloc[nonzero_idx[-1] + 1]
+
+        early_signal_frame = min(first_permanent.values())
+
+        start_frame = int(sep_frame * startCutoff)
+        end_frame = int(sep_frame * timeframe_fraction)
+
+        used_group = group[
+            (group['Frame'] >= start_frame) &
+            (group['Frame'] <= end_frame)
+        ]
+
+        if used_group.empty:
+            continue
+
+        agg_df = used_group[feature_cols].agg(agg_funcs)
+        agg_values_flat = agg_df.T.values.flatten()
+
+        row = pd.DataFrame(data=[agg_values_flat], columns=final_agg_cols)
+        row['run_id'] = run_id
+        row['early_signal_frame'] = early_signal_frame
+        row['total_separation_frame'] = sep_frame
+
+        rows.append(row)
+        run_ids.append(run_id)
+
+    if not rows:
+        raise ValueError("No valid runs found for early-signal regression.")
+
+    df = pd.concat(rows, ignore_index=True)
+
+    X = df.drop(columns=['run_id', 'early_signal_frame', 'total_separation_frame'])
+    y = df['early_signal_frame']
+
+    print(f"Early-signal data complete. X shape: {X.shape}, y shape: {y.shape}")
+    print(f"Mean early signal frame: {y.mean():.1f}")
+    print(f"Mean total separation frame: {df['total_separation_frame'].mean():.1f}")
+
+    return X, y, np.array(run_ids), df
+
+# This function trains a regression model to predict the early signal frame from aggregated features, and evaluates its stability across multiple random train/test splits.
+def train_stable_early_signal_model(
+    data,
+    total_sep,
+    params,
+    SaveFilePath,
+    name,
+    n_runs=20,
+    train_size=0.8,
+    base_random_state=42,
+    startCutoff=0.0
+):
+    all_runs = np.array(sorted(data['run_id'].unique()))
+    metric_rows = []
+
+    best_model = None
+    best_mae = np.inf
+
+    for run_idx in range(n_runs):
+        rs = base_random_state + run_idx
+
+        train_runs, test_runs = train_test_split(
+            all_runs,
+            train_size=train_size,
+            random_state=rs
+        )
+
+        X_train, y_train, _, _ = prepare_AggregatedEarlySignal_data_for_regressor(
+            data,
+            total_sep,
+            train_runs,
+            startCutoff=startCutoff,
+            timeframe_fraction=1.0
+        )
+
+        X_test, y_test, test_run_ids, test_df = prepare_AggregatedEarlySignal_data_for_regressor(
+            data,
+            total_sep,
+            test_runs,
+            startCutoff=startCutoff,
+            timeframe_fraction=1.0
+        )
+
+        model = fit_regressor_model_fixed(
+            X_train,
+            y_train,
+            params,
+            random_state=rs
+        )
+
+        y_pred = model.predict(X_test)
+
+        r2 = r2_score(y_test, y_pred)
+        mae = mean_absolute_error(y_test, y_pred)
+
+        metric_rows.append({
+            'run_idx': run_idx + 1,
+            'random_state': rs,
+            'test_r2': r2,
+            'test_mae_frames': mae
+        })
+
+        if mae < best_mae:
+            best_mae = mae
+            best_model = model
+
+    metrics_df = pd.DataFrame(metric_rows)
+
+    print("\nEARLY-SIGNAL PREDICTION STABILITY:")
+    print(f"Mean R2  : {metrics_df['test_r2'].mean():.3f} ± {metrics_df['test_r2'].std():.3f}")
+    print(f"Mean MAE : {metrics_df['test_mae_frames'].mean():.1f} ± {metrics_df['test_mae_frames'].std():.1f} frames")
+
+    metrics_df.to_csv(
+        os.path.join(SaveFilePath, f'{name}_EarlySignalPrediction_nRuns.csv'),
+        index=False
+    )
+
+    X_full, y_full, _, full_df = prepare_AggregatedEarlySignal_data_for_regressor(
+        data,
+        total_sep,
+        all_runs,
+        startCutoff=startCutoff,
+        timeframe_fraction=1.0
+    )
+
+    final_model = fit_regressor_model_fixed(
+        X_full,
+        y_full,
+        params,
+        random_state=base_random_state
+    )
+
+    model_path = os.path.join(
+        SaveFilePath,
+        f'{name}_FinalEarlySignalFrameModel.mkl'
+    )
+
+    joblib.dump(final_model, model_path)
+
+    print(f"Final early-signal model saved to: {model_path}")
+
+    return final_model, best_model, metrics_df, full_df
+
+def get_true_early_signal_frame(run_df, hbond_cols):
+    first_permanent = {}
+
+    for col in hbond_cols:
+        values = run_df[col].fillna(0).values
+        frames = run_df['Frame'].values
+
+        nonzero_idx = np.where(values > 0)[0]
+
+        if len(nonzero_idx) == 0:
+            first_permanent[col] = frames[0]
+        elif nonzero_idx[-1] == len(values) - 1:
+            first_permanent[col] = frames[-1]
+        else:
+            first_permanent[col] = frames[nonzero_idx[-1] + 1]
+
+    return min(first_permanent.values()), first_permanent
+def plot_early_separation_illustration(
+    NewData,
+    run_id,
+    total_sep,
+    predicted_early_frame=None,
+    SavePlotAdress=None,
+    name="Early separation illustration"
+):
+    run_df = (
+        NewData[NewData['run_id'] == run_id]
+        .sort_values('Frame')
+        .reset_index(drop=True)
+    )
+
+    hbond_cols = [c for c in run_df.columns if c.startswith('hbond_')]
+
+    if len(hbond_cols) == 0:
+        raise ValueError("No hbond columns found. Expected columns like hbond_G1C20.")
+
+    sep_frame = total_sep.loc[run_id]
+    true_early_frame, first_permanent = get_true_early_signal_frame(run_df, hbond_cols)
+
+    frames = run_df['Frame'].values
+    bonded_matrix = (run_df[hbond_cols].fillna(0).values > 0).astype(int)
+    total_hbonds = run_df[hbond_cols].fillna(0).sum(axis=1)
+
+    fig, axes = plt.subplots(
+        2, 1,
+        figsize=(13, 8),
+        sharex=True,
+        gridspec_kw={'height_ratios': [2.2, 1]}
+    )
+
+    ax = axes[0]
+
+    sns.heatmap(
+        bonded_matrix.T,
+        cmap=sns.color_palette(["#d73027", "#1a9850"], as_cmap=True),
+        cbar_kws={'label': 'Bonded state'},
+        ax=ax
+    )
+
+    tick_positions = np.linspace(0, len(frames) - 1, 8).astype(int)
+    ax.set_xticks(tick_positions)
+    ax.set_xticklabels(frames[tick_positions].astype(int), rotation=0)
+
+    ax.set_yticks(np.arange(len(hbond_cols)) + 0.5)
+    ax.set_yticklabels([c.replace('hbond_', '') for c in hbond_cols], rotation=0)
+
+    ax.set_ylabel("Base pair")
+    ax.set_title(f"{name} | Run {run_id}")
+
+    def frame_to_x(frame):
+        return np.searchsorted(frames, frame)
+
+    true_x = frame_to_x(true_early_frame)
+    sep_x = frame_to_x(sep_frame)
+
+    ax.axvline(true_x, color='blue', linestyle='--', linewidth=2,
+               label=f"True early signal: {true_early_frame:.0f}")
+
+    if predicted_early_frame is not None:
+        pred_x = frame_to_x(predicted_early_frame)
+        ax.axvline(pred_x, color='purple', linestyle='-.', linewidth=2,
+                   label=f"Predicted early signal: {predicted_early_frame:.0f}")
+
+    ax.axvline(sep_x, color='black', linestyle=':', linewidth=2.5,
+               label=f"Total separation: {sep_frame:.0f}")
+
+    ax.axvspan(true_x, sep_x, color='gold', alpha=0.18)
+
+    ax.legend(loc='upper right', frameon=True)
+
+    ax2 = axes[1]
+    ax2.plot(frames, total_hbonds, color='darkslategray', linewidth=2)
+
+    ax2.axvline(true_early_frame, color='blue', linestyle='--', linewidth=2)
+    if predicted_early_frame is not None:
+        ax2.axvline(predicted_early_frame, color='purple', linestyle='-.', linewidth=2)
+    ax2.axvline(sep_frame, color='black', linestyle=':', linewidth=2.5)
+
+    ax2.axvspan(true_early_frame, sep_frame, color='gold', alpha=0.18)
+
+    ax2.set_xlabel("Frame")
+    ax2.set_ylabel("Total hbond count")
+    ax2.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+
+    if SavePlotAdress is not None:
+        file_path = os.path.join(
+            SavePlotAdress,
+            f"EarlySeparationIllustration_run{run_id}.png"
+        )
+        fig.savefig(file_path, dpi=300, bbox_inches='tight')
+        print(f"Saved illustration to {file_path}")
+
+    plt.show()
+                
+def main(AllPath, modelPath, Name, SavePlotAdress):
+    NrReplicas = 100
+    FeaturesList = ['hbond', 'opening', 'twist', 'roll', 'slide', 'shift']
+
+    early_grid = np.array([0.30, 0.50, 1.0])
+    startCutOffArray = np.ones_like(early_grid) * 0.1
+
+    random_state = 42
+    n_runs = 2
+    trainSize = 0.8
+    testSize = 1 - trainSize
+
+    if trainSize + testSize != 1:
+        raise ValueError("Train and Test sizes are Wrong!!!!")
+
+
+    RowData, unbindingTime = load_allFeatures_data(AllPath, FeaturesList)
+
+    if len(unbindingTime) != NrReplicas:
+        raise ValueError("Wrong length for unbindingTime!")
+
+    print(
+        f'\nMax unbindingTime is {unbindingTime.max()} in Run {unbindingTime.idxmax()}, '
+        f'min unbinding is {unbindingTime.min()} in Run {unbindingTime.idxmin()}\n'
+    )
+
+    DataWithFeaturesPerBasePair = pivot_to_wide(RowData, FeaturesList)
+
+    for col in DataWithFeaturesPerBasePair.columns:
+        if DataWithFeaturesPerBasePair[col].isnull().any():
+            DataWithFeaturesPerBasePair.drop(columns=col, inplace=True)
+
+    NewData = DataWithFeaturesPerBasePair
+    allRuns = NewData['run_id'].unique()
+    
+#   Early prediction model training and stability analysis
+    X_early, y_early, early_runs, early_df = prepare_AggregatedEarlySignal_data_for_regressor(
+        NewData,
+        unbindingTime,
+        allRuns,
+        startCutoff=0.0,
+        timeframe_fraction=1.0
+    )
+
+    _, early_params, early_cv = train_RFRegressorModel(
+        SavePlotAdress,
+        'TUNE_EarlySignalFrameModel.mkl',
+        X_early,
+        y_early,
+        early_runs
+    )
+
+    final_early_model, best_split_model, early_metrics, early_label_df = train_stable_early_signal_model(
+        data=NewData,
+        total_sep=unbindingTime,
+        params=early_params,
+        SaveFilePath=SavePlotAdress,
+        name=Name,
+        n_runs=20,
+        startCutoff=0.0
+    )
+    # 2. Now predict one run for illustration
+    run_id = unbindingTime.idxmax()
+
+    X_one, y_one, _, label_df = prepare_AggregatedEarlySignal_data_for_regressor(
+        NewData,
+        unbindingTime,
+        [run_id],
+        startCutoff=0.0,
+        timeframe_fraction=1.0
+    )
+
+    predicted_early_frame = final_early_model.predict(X_one)[0]
+
+    # 3. Plot
+    plot_early_separation_illustration(
+        NewData=NewData,
+        run_id=run_id,
+        total_sep=unbindingTime,
+        predicted_early_frame=predicted_early_frame,
+        SavePlotAdress=SavePlotAdress,
+        name=Name
+    )
+
+#XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+    statistical_analysis=False
+    if statistical_analysis:
+        print("\n" + "=" * 80)
+        print("DESCRIPTIVE STATISTICS ANALYSIS ONLY")
+        print("=" * 80)
+            
+        descriptive_folder = os.path.join(SavePlotAdress, 'DescriptiveStatisticsOnly')
+        descriptive_results = run_full_descriptive_statistics_analysis(
+            NewData=NewData,
+            unbindingTime=unbindingTime,
+            SavePlotAdress=descriptive_folder,
+            Name=f'{Name}',
+            picked_runs=allRuns,
+            segments={
+                '10-30%': (0.10, 0.30),
+                '30-50%': (0.30, 0.50),
+            }
+        )
+
+        
+        stats_df = descriptive_results['segment_stats_df']  
+        
+        stacked_plot_path = os.path.join(
+            descriptive_folder,
+            f'{Name}_StackedBasePairSignalSummary.png'
+        )
+
+        plot_base_pair_signal_stacked_summary(
+            stats_df,
+            stacked_plot_path,
+            value_col='abs_paired_effect_size',
+            title=f'{Name}: Base-Pair Signal Decomposition Between 10-30% and 30-50%'
+        )
+        
+        # ====================== Short printed summary ======================
+        print("\n" + "=" * 80)
+        print("DESCRIPTIVE ANALYSIS COMPLETE")
+        print("=" * 80)
+
+        print("\nGenerated outputs include:")
+        print("  - Segment difference statistics CSV")
+        print("  - Mean-difference heatmap")
+        print("  - Paired-effect-size heatmap")
+        print("  - Cohen's d heatmap")
+        print("  - KS statistic heatmap")
+        print("  - Wasserstein distance heatmap")
+        print("  - Base-pair similarity clustermap")
+        print("  - Direction-of-change plot")
+        print("  - Stacked base-pair signal summary plot")
+
+        print(f"\nResults saved in:\n{descriptive_folder}")
+           
+    RunsForStability=False
+    if RunsForStability:
+        print(f"Early grid: {early_grid}")
+        print(f"Starting from {n_runs} runs...\n")
+        # ====================== Storage: classifier ======================
+        cls_acc_train_by_pct = {pct: [] for pct in early_grid}
+        cls_acc_test_by_pct = {pct: [] for pct in early_grid}
+        cls_f1_train_by_pct = {pct: [] for pct in early_grid}
+        cls_f1_test_by_pct = {pct: [] for pct in early_grid}
+
+        classifier_metric_rows = []
+        classifier_param_rows = []
+        best_classifier_models = {
+            pct: {'score': -np.inf, 'model': None}
+            for pct in early_grid
+        }
+
+        # ====================== Storage: sequence model ======================
+        seq_r2_train_by_pct = {pct: [] for pct in early_grid}
+        seq_r2_test_by_pct = {pct: [] for pct in early_grid}
+        seq_mae_train_by_pct = {pct: [] for pct in early_grid}
+        seq_mae_test_by_pct = {pct: [] for pct in early_grid}
+
+        sequence_metric_rows = []
+        sequence_param_rows = []
+        best_sequence_models = {
+            pct: {'score': -np.inf, 'model': None}
+            for pct in early_grid
+        }
+
+        seq_importances_train_by_pct = {pct: [] for pct in early_grid}
+        seq_importances_test_by_pct = {pct: [] for pct in early_grid}
+
+        seq_test_preds_by_run = {}
+        seq_test_true_by_run = {}
+        seq_train_preds_by_run = {}
+        seq_train_true_by_run = {}
+
+        seq_test_preds_by_pct = {pct: {} for pct in early_grid}
+        seq_test_true_by_pct = {pct: {} for pct in early_grid}
+
+        final_sequence_model = None
+
+        # ====================== Storage: total-separation regressor ======================
+        reg_r2_train_by_pct = {pct: [] for pct in early_grid}
+        reg_r2_test_by_pct = {pct: [] for pct in early_grid}
+        reg_mae_train_by_pct = {pct: [] for pct in early_grid}
+        reg_mae_test_by_pct = {pct: [] for pct in early_grid}
+
+        regressor_metric_rows = []
+        regressor_param_rows = []
+        best_regressor_models = {
+            pct: {'score': -np.inf, 'model': None}
+            for pct in early_grid
+        }
+
+        reg_test_preds_by_pct = {pct: {} for pct in early_grid}
+        reg_test_true_by_pct = {pct: {} for pct in early_grid}
+
+        regressor_bad_cases = []
+        most_negative_regressor = {
+            'test_r2': float('inf'),
+            'run_idx': None,
+            'pct': None,
+            'random_state': None,
+        }
+
+        total_sep_summary_all_runs = []
+        all_random_states = []
+
+        # ====================== Main repeated train/test loop ======================
+        for run_idx in range(n_runs):
+            current_rs = random_state + run_idx
+            all_random_states.append(current_rs)
+
+            trainRuns, testRuns = train_test_split(
+                allRuns,
+                train_size=trainSize,
+                test_size=testSize,
+                random_state=current_rs
+            )
+
+            for i, pct in enumerate(early_grid):
+                start_pct = startCutOffArray[i]
+                segment_label = f"{int(start_pct * 100)}-{int(pct * 100)}%"
+
+                print(f'\n--- RUN: {run_idx + 1} | random_state={current_rs} | {segment_label} frames ---')
+
+                # ==============================================================
+                # 1. Initiator classifier
+                # ==============================================================
+                X_train_cls, y_train_cls, trainRuns_cls = prepare_initiator_data_for_classifier(
+                    NewData,
+                    unbindingTime,
+                    trainRuns,
+                    startCutoff=start_pct,
+                    timeframe_fraction=pct,
+                    data_label='train classifier'
+                )
+
+                X_test_cls, y_test_cls, testRuns_cls = prepare_initiator_data_for_classifier(
+                    NewData,
+                    unbindingTime,
+                    testRuns,
+                    startCutoff=start_pct,
+                    timeframe_fraction=pct,
+                    data_label='test classifier'
+                )
+
+                if X_train_cls.empty or len(y_train_cls) == 0 or X_test_cls.empty or len(y_test_cls) == 0:
+                    raise ValueError("Classifier X or y is empty.")
+
+                cls_model, cls_params, cls_cv_f1 = train_RFInitiatorClassifier(
+                    SavePlotAdress,
+                    f"InitiatorClassifier_CV_6Features_{pct:.2f}_run{current_rs}.mkl",
+                    X_train_cls,
+                    y_train_cls,
+                    trainRuns_cls
+                )
+
+                y_pred_train_cls = cls_model.predict(X_train_cls)
+                y_pred_test_cls = cls_model.predict(X_test_cls)
+
+                cls_acc_train = accuracy_score(y_train_cls, y_pred_train_cls)
+                cls_acc_test = accuracy_score(y_test_cls, y_pred_test_cls)
+                cls_f1_train = f1_score(y_train_cls, y_pred_train_cls, average='macro')
+                cls_f1_test = f1_score(y_test_cls, y_pred_test_cls, average='macro')
+
+                cls_acc_train_by_pct[pct].append(cls_acc_train)
+                cls_acc_test_by_pct[pct].append(cls_acc_test)
+                cls_f1_train_by_pct[pct].append(cls_f1_train)
+                cls_f1_test_by_pct[pct].append(cls_f1_test)
+
+                classifier_metric_rows.append({
+                    'run_idx': run_idx + 1,
+                    'random_state': current_rs,
+                    'segment': segment_label,
+                    'pct': pct,
+                    'train_accuracy': cls_acc_train,
+                    'test_accuracy': cls_acc_test,
+                    'train_f1_macro': cls_f1_train,
+                    'test_f1_macro': cls_f1_test,
+                })
+
+                classifier_param_rows.append({
+                    'run_idx': run_idx + 1,
+                    'random_state': current_rs,
+                    'segment': segment_label,
+                    'pct': pct,
+                    'cv_f1_macro': cls_cv_f1,
+                    **cls_params
+                })
+
+                if cls_f1_test > best_classifier_models[pct]['score']:
+                    best_classifier_models[pct] = {
+                        'score': cls_f1_test,
+                        'model': cls_model,
+                        'run_idx': run_idx + 1,
+                        'random_state': current_rs,
+                        'segment': segment_label
+                    }
+
+                print(
+                    f"Initiator Classifier | "
+                    f"Train Acc: {cls_acc_train:.4f} | Test Acc: {cls_acc_test:.4f} | "
+                    f"Train F1: {cls_f1_train:.4f} | Test F1: {cls_f1_test:.4f}"
+                )
+
+                # ==============================================================
+                # 2. Sequence-rank regressor
+                # ==============================================================
+                X_train_seq, y_train_seq, trainRuns_seq = prepare_sequence_rank_data_for_regressor(
+                    NewData,
+                    unbindingTime,
+                    trainRuns,
+                    startCutoff=start_pct,
+                    timeframe_fraction=pct,
+                    data_label='train sequence'
+                )
+
+                X_test_seq, y_test_seq, testRuns_seq = prepare_sequence_rank_data_for_regressor(
+                    NewData,
+                    unbindingTime,
+                    testRuns,
+                    startCutoff=start_pct,
+                    timeframe_fraction=pct,
+                    data_label='test sequence'
+                )
+
+                if X_train_seq.empty or len(y_train_seq) == 0 or X_test_seq.empty or len(y_test_seq) == 0:
+                    raise ValueError("Sequence X or y is empty.")
+
+                seq_model, seq_params, seq_cv_r2 = train_RFSequenceModel(
+                    SavePlotAdress,
+                    f"Sequence_CV_6Features_{pct:.2f}_run{current_rs}.mkl",
+                    X_train_seq,
+                    y_train_seq,
+                    trainRuns_seq
+                )
+
+                y_pred_train_seq = seq_model.predict(X_train_seq)
+                y_pred_test_seq = seq_model.predict(X_test_seq)
+
+                seq_r2_train = np.mean([
+                    r2_score(y_train_seq[:, j], y_pred_train_seq[:, j])
+                    for j in range(10)
+                ])
+
+                seq_r2_test = np.mean([
+                    r2_score(y_test_seq[:, j], y_pred_test_seq[:, j])
+                    for j in range(10)
+                ])
+
+                seq_mae_train = np.mean([
+                    mean_absolute_error(y_train_seq[:, j], y_pred_train_seq[:, j])
+                    for j in range(10)
+                ])
+
+                seq_mae_test = np.mean([
+                    mean_absolute_error(y_test_seq[:, j], y_pred_test_seq[:, j])
+                    for j in range(10)
+                ])
+
+                seq_r2_train_by_pct[pct].append(seq_r2_train)
+                seq_r2_test_by_pct[pct].append(seq_r2_test)
+                seq_mae_train_by_pct[pct].append(seq_mae_train)
+                seq_mae_test_by_pct[pct].append(seq_mae_test)
+
+                sequence_metric_rows.append({
+                    'run_idx': run_idx + 1,
+                    'random_state': current_rs,
+                    'segment': segment_label,
+                    'pct': pct,
+                    'train_r2': seq_r2_train,
+                    'test_r2': seq_r2_test,
+                    'train_mae': seq_mae_train,
+                    'test_mae': seq_mae_test,
+                })
+
+                sequence_param_rows.append({
+                    'run_idx': run_idx + 1,
+                    'random_state': current_rs,
+                    'segment': segment_label,
+                    'pct': pct,
+                    'cv_r2': seq_cv_r2,
+                    **seq_params
+                })
+
+                if seq_r2_test > best_sequence_models[pct]['score']:
+                    best_sequence_models[pct] = {
+                        'score': seq_r2_test,
+                        'model': seq_model,
+                        'run_idx': run_idx + 1,
+                        'random_state': current_rs,
+                        'segment': segment_label
+                    }
+
+                for idx, run_id in enumerate(trainRuns_seq):
+                    seq_train_preds_by_run.setdefault(run_id, []).append(y_pred_train_seq[idx])
+                    seq_train_true_by_run.setdefault(run_id, y_train_seq[idx])
+
+                for idx, run_id in enumerate(testRuns_seq):
+                    seq_test_preds_by_run.setdefault(run_id, []).append(y_pred_test_seq[idx])
+                    seq_test_true_by_run.setdefault(run_id, y_test_seq[idx])
+
+                    seq_test_preds_by_pct[pct].setdefault(run_id, []).append(y_pred_test_seq[idx])
+                    seq_test_true_by_pct[pct].setdefault(run_id, y_test_seq[idx])
+
+                if hasattr(seq_model, 'feature_importances_'):
+                    seq_importance_series = pd.Series(
+                        seq_model.feature_importances_,
+                        index=X_train_seq.columns
+                    )
+                elif hasattr(seq_model, 'estimators_'):
+                    seq_importance_series = pd.Series(
+                        np.mean([est.feature_importances_ for est in seq_model.estimators_], axis=0),
+                        index=X_train_seq.columns
+                    )
+                else:
+                    seq_importance_series = pd.Series(
+                        np.zeros(X_train_seq.shape[1]),
+                        index=X_train_seq.columns
+                    )
+
+                seq_importances_train_by_pct[pct].append(seq_importance_series)
+                seq_importances_test_by_pct[pct].append(seq_importance_series.copy())
+                final_sequence_model = seq_model
+
+                print(
+                    f"Sequence Regressor | "
+                    f"Train R2: {seq_r2_train:.4f} | Test R2: {seq_r2_test:.4f} | "
+                    f"Train MAE: {seq_mae_train:.4f} | Test MAE: {seq_mae_test:.4f}"
+                )
+
+                # ==============================================================
+                # 3. Total-separation regressor
+                # ==============================================================
+                X_train_reg, y_train_reg, trainRuns_reg = prepare_AggregatedSequence_data_for_regressor(
+                    NewData,
+                    unbindingTime,
+                    trainRuns,
+                    startCutoff=start_pct,
+                    timeframe_fraction=pct
+                )
+
+                X_test_reg, y_test_reg, testRuns_reg = prepare_AggregatedSequence_data_for_regressor(
+                    NewData,
+                    unbindingTime,
+                    testRuns,
+                    startCutoff=start_pct,
+                    timeframe_fraction=pct
+                )
+
+                if X_train_reg.empty or y_train_reg.empty or X_test_reg.empty or y_test_reg.empty:
+                    raise ValueError("Regressor X or y is empty.")
+
+                reg_model, reg_params, reg_cv_r2 = train_RFRegressorModel(
+                    SavePlotAdress,
+                    f"Regressor_CV_6Features_{pct:.2f}_run{current_rs}.mkl",
+                    X_train_reg,
+                    y_train_reg,
+                    trainRuns_reg
+                )
+
+                y_pred_train_reg = reg_model.predict(X_train_reg)
+                y_pred_test_reg = reg_model.predict(X_test_reg)
+
+                reg_r2_train = r2_score(y_train_reg, y_pred_train_reg)
+                reg_r2_test = r2_score(y_test_reg, y_pred_test_reg)
+                reg_mae_train = mean_absolute_error(y_train_reg, y_pred_train_reg)
+                reg_mae_test = mean_absolute_error(y_test_reg, y_pred_test_reg)
+
+                reg_r2_train_by_pct[pct].append(reg_r2_train)
+                reg_r2_test_by_pct[pct].append(reg_r2_test)
+                reg_mae_train_by_pct[pct].append(reg_mae_train)
+                reg_mae_test_by_pct[pct].append(reg_mae_test)
+
+                regressor_metric_rows.append({
+                    'run_idx': run_idx + 1,
+                    'random_state': current_rs,
+                    'segment': segment_label,
+                    'pct': pct,
+                    'train_r2': reg_r2_train,
+                    'test_r2': reg_r2_test,
+                    'train_mae': reg_mae_train,
+                    'test_mae': reg_mae_test,
+                })
+
+                regressor_param_rows.append({
+                    'run_idx': run_idx + 1,
+                    'random_state': current_rs,
+                    'segment': segment_label,
+                    'pct': pct,
+                    'cv_r2': reg_cv_r2,
+                    **reg_params
+                })
+
+                if reg_r2_test > best_regressor_models[pct]['score']:
+                    best_regressor_models[pct] = {
+                        'score': reg_r2_test,
+                        'model': reg_model,
+                        'run_idx': run_idx + 1,
+                        'random_state': current_rs,
+                        'segment': segment_label
+                    }
+
+                for idx, run_id in enumerate(testRuns_reg):
+                    reg_test_preds_by_pct[pct].setdefault(run_id, []).append(y_pred_test_reg[idx])
+                    reg_test_true_by_pct[pct].setdefault(run_id, y_test_reg.iloc[idx])
+
+                if pct == 1.0:
+                    summary_df, best_info = predict_total_separation_summary(
+                        data=NewData,
+                        LoadedModel=reg_model,
+                        total_sep=unbindingTime,
+                        SaveFilePath=SavePlotAdress,
+                        name=f'RFR_TotalSeparationSummary_{pct:.2f}_run{current_rs}',
+                        early_grid=[1.0],
+                        target_r2=0.7,
+                        plot=False
+                    )
+                    summary_df['run_idx'] = run_idx + 1
+                    summary_df['random_state'] = current_rs
+                    summary_df['segment'] = '10-100%'
+                    total_sep_summary_all_runs.append(summary_df)
+
+                if reg_r2_test < 0.2:
+                    print(f"\nLOW REGRESSOR TEST R2 DETECTED -> RUN {run_idx + 1} | {segment_label}")
+                    print(f"Train R2 = {reg_r2_train:.4f} | Test R2 = {reg_r2_test:.4f}")
+                    print(f"Train MAE = {reg_mae_train:.4f} | Test MAE = {reg_mae_test:.4f}")
+
+                    reg_residuals = y_test_reg.values - y_pred_test_reg
+                    reg_abs_errors = np.abs(reg_residuals)
+
+                    print("\nRegressor diagnostics:")
+                    print(f"   MAE  = {mean_absolute_error(y_test_reg, y_pred_test_reg):.4f}")
+                    print(f"   RMSE = {np.sqrt(mean_squared_error(y_test_reg, y_pred_test_reg)):.4f}")
+                    print(f"   Mean residual = {reg_residuals.mean():.4f}")
+                    print(f"   Std residual  = {reg_residuals.std():.4f}")
+
+                    detailed_df = pd.DataFrame({
+                        'run_id': testRuns_reg,
+                        'true_unbinding_frame': y_test_reg.values,
+                        'pred_unbinding_frame': y_pred_test_reg,
+                        'abs_error': reg_abs_errors
+                    })
+
+                    bad_file = f'BadRegressorSplit_Details_run{run_idx + 1}_pct{pct * 100:.0f}_rs{current_rs}.csv'
+                    detailed_df.to_csv(bad_file, index=False)
+                    print(f"Saved regressor diagnostics to {bad_file}")
+
+                    regressor_bad_cases.append({
+                        'run_idx': run_idx + 1,
+                        'pct': pct,
+                        'segment': segment_label,
+                        'random_state': current_rs,
+                        'train_r2': reg_r2_train,
+                        'test_r2': reg_r2_test,
+                        'train_mae': reg_mae_train,
+                        'test_mae': reg_mae_test,
+                    })
+
+                    if reg_r2_test < most_negative_regressor['test_r2']:
+                        most_negative_regressor = {
+                            'test_r2': reg_r2_test,
+                            'run_idx': run_idx + 1,
+                            'pct': pct,
+                            'random_state': current_rs,
+                        }
+
+                print(
+                    f"Total-Separation Regressor | "
+                    f"Train R2: {reg_r2_train:.4f} | Test R2: {reg_r2_test:.4f} | "
+                    f"Train MAE: {reg_mae_train:.4f} | Test MAE: {reg_mae_test:.4f}"
+                )
+
+        # ====================== Save classifier summaries ======================
+        classifier_metrics_df = pd.DataFrame(classifier_metric_rows)
+        classifier_params_df = pd.DataFrame(classifier_param_rows)
+
+        classifier_summary = classifier_metrics_df.groupby('segment').agg(
+            n_runs=('run_idx', 'count'),
+            test_accuracy_mean=('test_accuracy', 'mean'),
+            test_accuracy_std=('test_accuracy', 'std'),
+            test_f1_macro_mean=('test_f1_macro', 'mean'),
+            test_f1_macro_std=('test_f1_macro', 'std'),
+            train_accuracy_mean=('train_accuracy', 'mean'),
+            train_f1_macro_mean=('train_f1_macro', 'mean'),
+        ).reset_index()
+
+        classifier_metrics_df.to_csv(os.path.join(SavePlotAdress, 'InitiatorClassifier_AllRuns.csv'), index=False)
+        classifier_params_df.to_csv(os.path.join(SavePlotAdress, 'InitiatorClassifier_SelectedParams_AllRuns.csv'), index=False)
+        classifier_summary.to_csv(os.path.join(SavePlotAdress, 'InitiatorClassifier_AverageResults.csv'), index=False)
+
+        print("\nInitiator classifier average results:")
+        print(classifier_summary.round(4).to_string(index=False))
+
+        for pct, info in best_classifier_models.items():
+            if info['model'] is None:
+                continue
+            segment_label = f"10-{int(pct * 100)}%"
+            save_path = os.path.join(
+                SavePlotAdress,
+                f"BestInitiatorClassifier_{segment_label.replace('%', 'pct')}_F1_{info['score']:.3f}.mkl"
+            )
+            joblib.dump(info['model'], save_path)
+            print(f"Best initiator classifier saved: {save_path}")
+
+        # ====================== Save sequence summaries ======================
+        sequence_metrics_df = pd.DataFrame(sequence_metric_rows)
+        sequence_params_df = pd.DataFrame(sequence_param_rows)
+
+        sequence_summary = sequence_metrics_df.groupby('segment').agg(
+            n_runs=('run_idx', 'count'),
+            test_r2_mean=('test_r2', 'mean'),
+            test_r2_std=('test_r2', 'std'),
+            test_mae_mean=('test_mae', 'mean'),
+            test_mae_std=('test_mae', 'std'),
+            train_r2_mean=('train_r2', 'mean'),
+            train_mae_mean=('train_mae', 'mean'),
+        ).reset_index()
+
+        sequence_metrics_df.to_csv(os.path.join(SavePlotAdress, 'Sequence_AllRuns.csv'), index=False)
+        sequence_params_df.to_csv(os.path.join(SavePlotAdress, 'Sequence_SelectedParams_AllRuns.csv'), index=False)
+        sequence_summary.to_csv(os.path.join(SavePlotAdress, 'Sequence_AverageResults.csv'), index=False)
+
+        print("\nSequence average results:")
+        print(sequence_summary.round(4).to_string(index=False))
+
+        for pct, info in best_sequence_models.items():
+            if info['model'] is None:
+                continue
+            segment_label = f"10-{int(pct * 100)}%"
+            save_path = os.path.join(
+                SavePlotAdress,
+                f"BestSequenceModel_{segment_label.replace('%', 'pct')}_R2_{info['score']:.3f}.mkl"
+            )
+            joblib.dump(info['model'], save_path)
+            print(f"Best sequence model saved: {save_path}")
+
+        # ====================== Save regressor summaries ======================
+        regressor_metrics_df = pd.DataFrame(regressor_metric_rows)
+        regressor_params_df = pd.DataFrame(regressor_param_rows)
+
+        regressor_summary = regressor_metrics_df.groupby('segment').agg(
+            n_runs=('run_idx', 'count'),
+            test_r2_mean=('test_r2', 'mean'),
+            test_r2_std=('test_r2', 'std'),
+            test_mae_mean=('test_mae', 'mean'),
+            test_mae_std=('test_mae', 'std'),
+            train_r2_mean=('train_r2', 'mean'),
+            train_mae_mean=('train_mae', 'mean'),
+        ).reset_index()
+
+        regressor_metrics_df.to_csv(os.path.join(SavePlotAdress, 'Regressor_AllRuns.csv'), index=False)
+        regressor_params_df.to_csv(os.path.join(SavePlotAdress, 'Regressor_SelectedParams_AllRuns.csv'), index=False)
+        regressor_summary.to_csv(os.path.join(SavePlotAdress, 'Regressor_AverageResults.csv'), index=False)
+
+        print("\nRegressor average results:")
+        print(regressor_summary.round(4).to_string(index=False))
+
+        for pct, info in best_regressor_models.items():
+            if info['model'] is None:
+                continue
+            segment_label = f"10-{int(pct * 100)}%"
+            save_path = os.path.join(
+                SavePlotAdress,
+                f"BestRegressorModel_{segment_label.replace('%', 'pct')}_R2_{info['score']:.3f}.mkl"
+            )
+            joblib.dump(info['model'], save_path)
+            print(f"Best regressor model saved: {save_path}")
+
+        # ====================== Cumulative sequence evaluation ======================
+        cumulative_sequence_rows = []
+
+        for pct in early_grid:
+            segment_label = f"10-{int(pct * 100)}%"
+
+            for method in ['mean', 'mode']:
+                y_pred_agg, y_true_agg, run_ids_agg = build_aggregated_dataset(
+                    seq_test_preds_by_pct[pct],
+                    seq_test_true_by_pct[pct],
+                    method=method
+                )
+
+                if y_pred_agg.size == 0:
+                    continue
+
+                cumulative_r2 = np.mean([
+                    r2_score(y_true_agg[:, j], y_pred_agg[:, j])
+                    for j in range(10)
+                ])
+
+                cumulative_mae = np.mean([
+                    mean_absolute_error(y_true_agg[:, j], y_pred_agg[:, j])
+                    for j in range(10)
+                ])
+
+                cumulative_sequence_rows.append({
+                    'segment': segment_label,
+                    'method': method,
+                    'n_unique_test_runs': len(run_ids_agg),
+                    'cumulative_r2': cumulative_r2,
+                    'cumulative_mae': cumulative_mae,
+                })
+
+        cumulative_sequence_df = pd.DataFrame(cumulative_sequence_rows)
+        cumulative_sequence_df.to_csv(
+            os.path.join(SavePlotAdress, 'Sequence_CumulativeOutOfSampleResults.csv'),
+            index=False
+        )
+
+        print("\nCumulative sequence results:")
+        print(cumulative_sequence_df.round(4).to_string(index=False))
+
+        # ====================== Aggregated sequence feature importance ======================
+        print("\n" + "=" * 70)
+        print("AGGREGATED SEQUENCE FEATURE IMPORTANCE PLOTS")
+        print("=" * 70)
+
+        for pct in early_grid:
+            train_agg = aggregate_feature_importance_stats(seq_importances_train_by_pct[pct])
+            test_agg = aggregate_feature_importance_stats(seq_importances_test_by_pct[pct])
+
+            agg_plot_path = os.path.join(
+                SavePlotAdress,
+                f'Aggregated_FeatureImportances_Sequence_{pct:.2f}.png'
+            )
+
+            plot_aggregated_feature_importances(
+                train_agg_df=train_agg,
+                test_agg_df=test_agg,
+                save_path=agg_plot_path,
+                title_suffix=f'Sequence Model {pct * 100:.0f}% Frames (Averaged over {n_runs} runs)'
+            )
+
+            train_csv = os.path.join(SavePlotAdress, f'SeqFeatureImportanceSummary_Train_{pct:.2f}.csv')
+            test_csv = os.path.join(SavePlotAdress, f'SeqFeatureImportanceSummary_Test_{pct:.2f}.csv')
+            train_plot = os.path.join(SavePlotAdress, f'SeqFeatureImportanceSummary_Train_{pct:.2f}.png')
+            test_plot = os.path.join(SavePlotAdress, f'SeqFeatureImportanceSummary_Test_{pct:.2f}.png')
+
+            save_feature_importance_summary(
+                train_agg,
+                train_csv,
+                train_plot,
+                title=f'Sequence Model Train Feature Importance Summary ({pct:.2f})',
+                top_n=40
+            )
+
+            save_feature_importance_summary(
+                test_agg,
+                test_csv,
+                test_plot,
+                title=f'Sequence Model Test Feature Importance Summary ({pct:.2f})',
+                top_n=40
+            )
+
+        # ====================== Aggregated sequence prediction evaluation ======================
+        print("\n" + "=" * 70)
+        print("AGGREGATED SEQUENCE PREDICTION EVALUATION")
+        print("=" * 70)
+
+        for method in ['mean', 'mode']:
+            y_test_pred_agg, y_test_true_agg, test_run_ids = build_aggregated_dataset(
+                seq_test_preds_by_run,
+                seq_test_true_by_run,
+                method=method
+            )
+
+            y_train_pred_agg, y_train_true_agg, train_run_ids = build_aggregated_dataset(
+                seq_train_preds_by_run,
+                seq_train_true_by_run,
+                method=method
+            )
+
+            if y_test_pred_agg.size == 0 or y_train_pred_agg.size == 0:
+                print(f"No aggregated sequence data available for method={method}.")
+                continue
+
+            print(f"\nAggregated sequence evaluation method: {method}")
+
+            evaluate_model_on_train_test_data(
+                Name=f'Aggregated_{method}_Sequence',
+                FigPath=SavePlotAdress,
+                model=None,
+                X_train=None,
+                Y_train=y_train_true_agg,
+                run_ids=train_run_ids,
+                X_test=None,
+                Y_test=y_test_true_agg,
+                feature_cols=[],
+                startFrame=0.0,
+                timeframe_fraction=1.0,
+                y_train_pred=y_train_pred_agg,
+                y_test_pred=y_test_pred_agg,
+                aggregate_label=method
+            )
+
+        # ====================== Total-separation summary ======================
+        if total_sep_summary_all_runs:
+            total_sep_summary_df = pd.concat(total_sep_summary_all_runs, ignore_index=True)
+
+            total_sep_average_summary = total_sep_summary_df.groupby('segment').agg(
+                n_runs=('run_idx', 'count'),
+                r2_mean=('r2_score', 'mean'),
+                r2_std=('r2_score', 'std'),
+                mae_mean=('mae_frames', 'mean'),
+                mae_std=('mae_frames', 'std'),
+                avg_frames_mean=('avg_frames', 'mean')
+            ).reset_index()
+
+            total_sep_summary_df.to_csv(
+                os.path.join(SavePlotAdress, 'TotalSeparation_10to100_AllRuns.csv'),
+                index=False
+            )
+
+            total_sep_average_summary.to_csv(
+                os.path.join(SavePlotAdress, 'TotalSeparation_10to100_AverageSummary.csv'),
+                index=False
+            )
+
+            print("\nAverage total-separation summary over all n_runs:")
+            print(total_sep_average_summary.round(4).to_string(index=False))
+
+        # ====================== Bad regressor split summary ======================
+        print("\n" + "=" * 90)
+        print("REGRESSOR LOW-R2 SPLIT SUMMARY")
+        print("=" * 90)
+
+        total_regressor_evaluations = n_runs * len(early_grid)
+        good_regressor_evaluations = total_regressor_evaluations - len(regressor_bad_cases)
+
+        if regressor_bad_cases:
+            bad_regressor_df = pd.DataFrame(regressor_bad_cases)
+            print("Bad regressor runs:")
+            print(bad_regressor_df.round(4).to_string(index=False))
+
+            print(
+                f"\nWorst regressor split -> Run {most_negative_regressor['run_idx']} | "
+                f"{most_negative_regressor['pct'] * 100:.0f}% | "
+                f"random_state={most_negative_regressor['random_state']} | "
+                f"Test R2={most_negative_regressor['test_r2']:.4f}"
+            )
+        else:
+            print("No low-R2 regressor splits found.")
+
+        print(
+            f"\nGood regressor evaluations: {good_regressor_evaluations} | "
+            f"Bad regressor evaluations: {len(regressor_bad_cases)}"
+        )
+
+        # ====================== Final averages ======================
+        print("\n" + "=" * 60)
+        print(f"FINAL AVERAGED RESULTS OVER {n_runs} RANDOM SPLITS")
+        print("=" * 60)
+
+        for i, pct in enumerate(early_grid):
+            segment_label = f"{startCutOffArray[i] * 100:.0f}-{pct * 100:.0f}%"
+
+            print(f"\n--- {segment_label} frames ---")
+
+            print(
+                f"Classifier Test Acc : {np.mean(cls_acc_test_by_pct[pct]):.4f} "
+                f"+/- {np.std(cls_acc_test_by_pct[pct]):.4f}"
+            )
+            print(
+                f"Classifier Test F1  : {np.mean(cls_f1_test_by_pct[pct]):.4f} "
+                f"+/- {np.std(cls_f1_test_by_pct[pct]):.4f}"
+            )
+
+            print(
+                f"Sequence Test R2    : {np.mean(seq_r2_test_by_pct[pct]):.4f} "
+                f"+/- {np.std(seq_r2_test_by_pct[pct]):.4f}"
+            )
+            print(
+                f"Sequence Test MAE   : {np.mean(seq_mae_test_by_pct[pct]):.4f} "
+                f"+/- {np.std(seq_mae_test_by_pct[pct]):.4f}"
+            )
+
+            print(
+                f"Regressor Test R2   : {np.mean(reg_r2_test_by_pct[pct]):.4f} "
+                f"+/- {np.std(reg_r2_test_by_pct[pct]):.4f}"
+            )
+            print(
+                f"Regressor Test MAE  : {np.mean(reg_mae_test_by_pct[pct]):.4f} "
+                f"+/- {np.std(reg_mae_test_by_pct[pct]):.4f}"
+            )
+
+        print(f'\nAll random seeds: {all_random_states}')
+
+        # ====================== Plots ======================
+        PerformancePlot_Sequence(
+            seq_r2_train_by_pct,
+            seq_r2_test_by_pct,
+            seq_mae_train_by_pct,
+            seq_mae_test_by_pct,
+            early_grid,
+            n_runs,
+            startCutOffArray,
+            SavePlotAdress,
+            model_type='Sequence'
+        )
+
+        PerformancePlot(
+            reg_r2_train_by_pct,
+            reg_r2_test_by_pct,
+            reg_mae_train_by_pct,
+            reg_mae_test_by_pct,
+            early_grid,
+            n_runs,
+            startCutOffArray,
+            SavePlotAdress,
+            model_type='Regressor'
+        )
+
+        PlotSequenceSummary(
+            seq_r2_train_by_pct,
+            seq_r2_test_by_pct,
+            seq_mae_train_by_pct,
+            seq_mae_test_by_pct,
+            early_grid,
+            n_runs,
+            SavePlotAdress,
+            Name,
+            model_type='Sequence'
+        )
+
+        PlotEarlyFramePredictionSummary(
+            reg_r2_test_by_pct,
+            reg_mae_test_by_pct,
+            early_grid,
+            SavePlotAdress,
+            Name,
+            target_r2=0.7,
+            model_type='Regressor'
+        )
+
+        regressor_all_runs_summary_path = os.path.join(
+            SavePlotAdress,
+            f'{Name}_Regressor_AllRunsSummary.png'
+        )
+
+        plot_all_runs_summary(
+            reg_r2_train_by_pct,
+            reg_r2_test_by_pct,
+            reg_mae_train_by_pct,
+            reg_mae_test_by_pct,
+            early_grid,
+            n_runs,
+            save_path=regressor_all_runs_summary_path,
+            name=Name,
+            model_type='Regressor'
+        )
+
+        if final_sequence_model is not None:
+            agg_model_path = os.path.join(
+                SavePlotAdress,
+                f'{Name}_FinalSequenceModel_AggregatedImportance.png'
+            )
+
+            plot_aggregated_feature_importance(
+                final_sequence_model,
+                topN=30,
+                save_path=agg_model_path,
+                title_prefix=Name,
+                model_type='Sequence'
+            )   
+if __name__ == "__main__":
+    system=1
+    if system==1:
+        name='all_PO System'
+        fixedDataPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\all_PO'
+        pathNames=['all_PO_1st_feature_hydrogen_bond','all_PO_2nd_feature_opening', 'all_PO_3rd_feature_twist', 'all_PO_4th_feature_roll','all_PO_5th_feature_slide','all_PO_6th_feature_shift' ]
+    elif system==2:        
+        name='Rp_System'
+        fixedDataPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\all_Rp'
+        pathNames=['all_Rp_1st_feature_hydrogen_bond','all_Rp_2nd_feature_opening', 'all_Rp_3rd_feature_twist', 'all_Rp_4th_feature_roll','all_Rp_5th_feature_slide','all_Rp_6th_feature_shift' ]
+    elif system==3:    
+        name='All_Sp_System'
+        fixedDataPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\all_Sp'
+        pathNames=['all_Sp_1st_feature_hydrogen_bond','all_Sp_2nd_feature_opening', 'all_Sp_3rd_feature_twist', 'all_Sp_4th_feature_roll','all_Sp_5th_feature_slide','all_Sp_6th_feature_shift' ]
+    elif system==4:    
+        name='single_Ps_System'
+        fixedDataPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\single_PS'
+        pathNames=['single_PS_1st_feature_hydrogen_bond','single_PS_2nd_feature_opening', 'single_PS_3rd_feature_twist', 'single_PS_4th_feature_roll','single_PS_5th_feature_slide','single_PS_6th_feature_shift' ]
+    else:
+        print('Wrong System decided!!!!!!!!!!!!!!')
+    
+    AllDataPAth=[os.path.join(fixedDataPath, p) for p in pathNames]
+    #savingPlotPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\ASO_Data\plots\NewPlots\FilteredDataPlots\NewPlots'
+    #savingPlotPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\Plots_for_meeting'
+    savingPlotPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\18Feb2026'
+    
+    ################## Creating saving Plot folders for each system
+    folder = os.path.join(savingPlotPath, name, 'CleanFigures')
+    if not os.path.exists(folder):
+        os.makedirs(folder)
+    print(f'adress: {folder}')    
+    main(AllDataPAth, folder, name, folder)
+
+
+
