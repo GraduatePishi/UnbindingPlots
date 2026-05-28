@@ -17,7 +17,7 @@ import matplotlib.pyplot as plt
 import glob
 import os
 import numpy as np
-from scipy.stats import ks_2samp, mode, wasserstein_distance, spearmanr   
+from scipy.stats import ks_2samp, mode, wasserstein_distance, spearmanr,pearsonr   
 from scipy.cluster.hierarchy import linkage
 from sklearn.ensemble import RandomForestClassifier,RandomForestRegressor, ExtraTreesRegressor
 from sklearn.multioutput import MultiOutputRegressor, MultiOutputClassifier
@@ -712,12 +712,12 @@ def perform_cross_validation_and_tuning_for_RFR(
     ModelName,
     n_folds: int = 5):
     param_grid = {
-        'n_estimators': [200, 400, 600],
-        'max_depth': [None,  6, 10],
-        'max_features': ['sqrt', 'log2'],
-        'min_samples_leaf': [2, 4],
-        'min_samples_split': [2, 4],
-        'bootstrap': [True]
+        'n_estimators': [300, 600, 1000, 1500],
+        'max_depth': [None, 3, 5, 8, 12, 20],
+        'max_features': ['sqrt', 'log2', 0.3, 0.5, 0.8],
+        'min_samples_leaf': [1, 2, 3, 5, 8],
+        'min_samples_split': [2, 4, 8, 12],
+        'bootstrap': [True],
     }
 
     rfr = RandomForestRegressor(random_state=42, n_jobs=1)
@@ -727,7 +727,7 @@ def perform_cross_validation_and_tuning_for_RFR(
         'MAE': 'neg_mean_absolute_error'
     }
 
-    RandomIter = 5
+    RandomIter = 50
     GridSearch = False
 
     if GridSearch:
@@ -3896,18 +3896,349 @@ def plot_early_separation_illustration(
         )
         fig.savefig(file_path, dpi=300, bbox_inches='tight')
         print(f"Saved illustration to {file_path}")
+        plt.close(fig)
+    else:
+        plt.show()
+        
+def build_early_signal_summary(NewData, total_sep, model=None):
+    rows = []
 
-    plt.show()
-                
+    for run_id in sorted(NewData['run_id'].unique()):
+        run_df = (
+            NewData[NewData['run_id'] == run_id]
+            .sort_values('Frame')
+            .reset_index(drop=True)
+        )
+
+        hbond_cols = [c for c in run_df.columns if c.startswith('hbond_')]
+        hbond_cols = sort_hbond_cols_by_chain(hbond_cols)
+
+        true_early_frame, first_permanent = get_true_early_signal_frame(run_df, hbond_cols)
+        total_frame = total_sep.loc[run_id]
+
+        predicted_early_frame = np.nan
+        if model is not None:
+            X_one, _, _, _ = prepare_AggregatedEarlySignal_data_for_regressor(
+                NewData,
+                total_sep,
+                [run_id],
+                startCutoff=0.0,
+                timeframe_fraction=1.0
+            )
+            predicted_early_frame = model.predict(X_one)[0]
+
+        rows.append({
+            'run_id': run_id,
+            'true_early_frame': true_early_frame,
+            'predicted_early_frame': predicted_early_frame,
+            'total_separation_frame': total_frame,
+            'true_relative_early': true_early_frame / total_frame,
+            'predicted_relative_early': predicted_early_frame / total_frame
+                if not pd.isna(predicted_early_frame) else np.nan,
+            'warning_window_frames': total_frame - true_early_frame,
+            'warning_window_fraction': 1 - (true_early_frame / total_frame),
+            'prediction_error_frames': predicted_early_frame - true_early_frame
+                if not pd.isna(predicted_early_frame) else np.nan,
+            'absolute_prediction_error_frames': abs(predicted_early_frame - true_early_frame)
+                if not pd.isna(predicted_early_frame) else np.nan,
+        })
+
+    return pd.DataFrame(rows)
+def plot_all_replicas_early_signal_summary(summary_df, SavePlotAdress, name):
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+
+    sns.histplot(
+        summary_df['true_relative_early'],
+        bins=20,
+        kde=True,
+        ax=axes[0, 0],
+        color='steelblue'
+    )
+    axes[0, 0].set_xlabel('True early signal / total separation')
+    axes[0, 0].set_ylabel('Number of replicas')
+    axes[0, 0].set_title('When early signal appears')
+
+    sns.histplot(
+        summary_df['warning_window_fraction'],
+        bins=20,
+        kde=True,
+        ax=axes[0, 1],
+        color='darkorange'
+    )
+    axes[0, 1].set_xlabel('Warning window fraction')
+    axes[0, 1].set_ylabel('Number of replicas')
+    axes[0, 1].set_title('How much warning time exists')
+
+    if summary_df['predicted_early_frame'].notna().any():
+        axes[1, 0].scatter(
+            summary_df['true_early_frame'],
+            summary_df['predicted_early_frame'],
+            alpha=0.75,
+            color='purple'
+        )
+
+        min_val = min(
+            summary_df['true_early_frame'].min(),
+            summary_df['predicted_early_frame'].min()
+        )
+        max_val = max(
+            summary_df['true_early_frame'].max(),
+            summary_df['predicted_early_frame'].max()
+        )
+
+        axes[1, 0].plot([min_val, max_val], [min_val, max_val], 'k--')
+        axes[1, 0].set_xlabel('True early signal frame')
+        axes[1, 0].set_ylabel('Predicted early signal frame')
+        axes[1, 0].set_title('Prediction accuracy across replicas')
+
+        sns.histplot(
+            summary_df['prediction_error_frames'],
+            bins=20,
+            kde=True,
+            ax=axes[1, 1],
+            color='crimson'
+        )
+        axes[1, 1].axvline(0, color='black', linestyle='--')
+        axes[1, 1].set_xlabel('Prediction error, frames')
+        axes[1, 1].set_ylabel('Number of replicas')
+        axes[1, 1].set_title('Prediction error distribution')
+    else:
+        axes[1, 0].axis('off')
+        axes[1, 1].axis('off')
+
+    fig.suptitle(f'{name}: Early Separation Signal Across All Replicas', fontsize=16)
+    plt.tight_layout()
+
+    save_path = os.path.join(SavePlotAdress, f'{name}_AllReplicas_EarlySignalSummary.png')
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Saved all-replica early signal summary to {save_path}")
+def choose_representative_test_run_by_distribution(
+    summary_df,
+    n_splits=50,
+    train_size=0.8,
+    base_random_state=42
+):
+    """
+    Choose a test run from the split where train/test distributions of
+    relative early signal are most similar.
+    """
+    all_runs = summary_df['run_id'].values
+    best = {
+        'ks_stat': np.inf,
+        'random_state': None,
+        'train_runs': None,
+        'test_runs': None,
+        'chosen_run': None
+    }
+
+    for i in range(n_splits):
+        rs = base_random_state + i
+
+        train_runs, test_runs = train_test_split(
+            all_runs,
+            train_size=train_size,
+            random_state=rs
+        )
+
+        train_vals = summary_df[
+            summary_df['run_id'].isin(train_runs)
+        ]['true_relative_early']
+
+        test_vals = summary_df[
+            summary_df['run_id'].isin(test_runs)
+        ]['true_relative_early']
+
+        ks_stat, p_value = ks_2samp(train_vals, test_vals)
+
+        if ks_stat < best['ks_stat']:
+            # Pick the most central test run from this good split
+            median_val = test_vals.median()
+
+            test_summary = summary_df[
+                summary_df['run_id'].isin(test_runs)
+            ].copy()
+
+            test_summary['distance_to_test_median'] = (
+                test_summary['true_relative_early'] - median_val
+            ).abs()
+
+            chosen_run = test_summary.sort_values(
+                'distance_to_test_median'
+            ).iloc[0]['run_id']
+
+            best = {
+                'ks_stat': ks_stat,
+                'p_value': p_value,
+                'random_state': rs,
+                'train_runs': train_runs,
+                'test_runs': test_runs,
+                'chosen_run': int(chosen_run)
+            }
+
+    print("\nRepresentative split/run selected:")
+    print(f"  random_state: {best['random_state']}")
+    print(f"  KS statistic: {best['ks_stat']:.4f}")
+    print(f"  KS p-value  : {best['p_value']:.4f}")
+    print(f"  chosen run  : {best['chosen_run']}")
+
+    return best                   
+def plot_predicted_vs_simulated_dissociation(pred_df, SavePlotAdress, name):
+    fig, ax = plt.subplots(figsize=(7, 7))
+
+    x = pred_df['simulated_time_to_dissociation']
+    y = pred_df['predicted_time_to_dissociation']
+
+    ax.scatter(x, y, alpha=0.75, color='steelblue', edgecolor='black', linewidth=0.4)
+
+    min_val = min(x.min(), y.min())
+    max_val = max(x.max(), y.max())
+
+    ax.plot([min_val, max_val], [min_val, max_val], 'k--', linewidth=2, label='Perfect prediction')
+
+    pearson_r, pearson_p = pearsonr(x, y)
+    spearman_rho, spearman_p = spearmanr(x, y)
+    r2 = r2_score(x, y)
+    mae = mean_absolute_error(x, y)
+
+    ax.text(
+        0.05, 0.95,
+        f"Pearson r = {pearson_r:.3f}\n"
+        f"Spearman rho = {spearman_rho:.3f}\n"
+        f"R2 = {r2:.3f}\n"
+        f"MAE = {mae:.1f} frames",
+        transform=ax.transAxes,
+        va='top',
+        bbox=dict(boxstyle='round', facecolor='white', alpha=0.85)
+    )
+
+    ax.set_xlabel('Simulated time-to-dissociation (frames)')
+    ax.set_ylabel('ML-predicted time-to-dissociation (frames)')
+    ax.set_title(f'{name}: Predicted vs Simulated Time-to-Dissociation')
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+
+    save_path = os.path.join(SavePlotAdress, f'{name}_PredictedVsSimulated_TimeToDissociation.png')
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Saved predicted-vs-simulated plot to {save_path}")
+def plot_all_replicas_basepair_disconnection_heatmap(
+    NewData,
+    total_sep,
+    SavePlotAdress,
+    name,
+    n_bins=100
+):
+    hbond_cols = [c for c in NewData.columns if c.startswith('hbond_')]
+    hbond_cols = sort_hbond_cols_by_chain(hbond_cols)
+
+    bin_edges = np.linspace(0, 1, n_bins + 1)
+    bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+
+    heat = np.zeros((len(hbond_cols), n_bins))
+    counts = np.zeros((len(hbond_cols), n_bins))
+
+    for run_id in sorted(NewData['run_id'].unique()):
+        run_df = (
+            NewData[NewData['run_id'] == run_id]
+            .sort_values('Frame')
+            .reset_index(drop=True)
+        )
+
+        sep_frame = total_sep.loc[run_id]
+        frames = run_df['Frame'].values
+        rel_time = frames / sep_frame
+
+        _, first_permanent = get_true_early_signal_frame(run_df, hbond_cols)
+
+        for pair_idx, col in enumerate(hbond_cols):
+            disconnect_rel = first_permanent[col] / sep_frame
+
+            for b, center in enumerate(bin_centers):
+                heat[pair_idx, b] += center >= disconnect_rel
+                counts[pair_idx, b] += 1
+
+    frac_disconnected = heat / counts
+
+    fig, ax = plt.subplots(figsize=(14, 6))
+
+    sns.heatmap(
+        frac_disconnected,
+        cmap='mako',
+        vmin=0,
+        vmax=1,
+        ax=ax,
+        cbar_kws={'label': 'Fraction of replicas permanently disconnected'}
+    )
+
+    ax.set_yticks(np.arange(len(hbond_cols)) + 0.5)
+    ax.set_yticklabels([c.replace('hbond_', '') for c in hbond_cols], rotation=0)
+
+    xticks = np.linspace(0, n_bins - 1, 6).astype(int)
+    ax.set_xticks(xticks + 0.5)
+    ax.set_xticklabels([f"{bin_centers[i]:.1f}" for i in xticks])
+
+    ax.set_xlabel("Normalized trajectory time")
+    ax.set_ylabel("Base pair")
+    ax.set_title(f"{name}: Base-pair separation progression across all replicas")
+
+    plt.tight_layout()
+
+    save_path = os.path.join(
+        SavePlotAdress,
+        f"{name}_AllReplicas_BasePairDisconnectionHeatmap.png"
+    )
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Saved all-replica base-pair heatmap to {save_path}")
+        
 def main(AllPath, modelPath, Name, SavePlotAdress):
     NrReplicas = 100
     FeaturesList = ['hbond', 'opening', 'twist', 'roll', 'slide', 'shift']
+    # ====================== QUESTION FLAGS ======================
+    ANSWER_Q1_FULL_TRAJECTORY = True   # Q1: full-trajectory time-to-dissociation prediction: runs only 10-100%.
+    ANSWER_Q2_EARLY_WINDOW = False     # Q2: early-window time-to-dissociation prediction: runs only early windows: 10-30%, 10-50%, 10-70%.
+    ANSWER_Q3_EARLY_SIGNAL_FRAME = False
+    # Turn off expensive unrelated analyses
+    RUN_INITIATOR_CLASSIFIER = False
+    RUN_SEQUENCE_RANK_MODEL = False
+    RUN_EARLY_SIGNAL_FRAME_MODEL = False
+    RUN_DESCRIPTIVE_STATS = False
+    RUN_SEQUENCE_FEATURE_IMPORTANCE = False
+    RUN_SEQUENCE_AGGREGATED_EVAL = False
 
-    early_grid = np.array([0.30, 0.50, 1.0])
+    earlySeparation = ANSWER_Q3_EARLY_SIGNAL_FRAME
+
+    RUN_TOTAL_SEPARATION_REGRESSOR = (
+        ANSWER_Q1_FULL_TRAJECTORY or ANSWER_Q2_EARLY_WINDOW
+    )
+
+    if not (RUN_TOTAL_SEPARATION_REGRESSOR or earlySeparation):
+        raise ValueError(
+            "At least one analysis flag must be True: "
+            "ANSWER_Q1_FULL_TRAJECTORY, ANSWER_Q2_EARLY_WINDOW, or ANSWER_Q3_EARLY_SIGNAL_FRAME."
+        )
+
+    early_grid = []#np.array([0.30, 0.50, 0.70, 1.0])
+    FULL_TRAJECTORY_GRID = np.array([1.00])
+    EARLY_WINDOW_GRID = np.array([0.30, 0.50, 0.70])
+
+    if ANSWER_Q1_FULL_TRAJECTORY and ANSWER_Q2_EARLY_WINDOW:
+        early_grid = np.unique(np.r_[EARLY_WINDOW_GRID, FULL_TRAJECTORY_GRID])
+    elif ANSWER_Q1_FULL_TRAJECTORY:
+        early_grid = FULL_TRAJECTORY_GRID
+    elif ANSWER_Q2_EARLY_WINDOW:
+        early_grid = EARLY_WINDOW_GRID
+
     startCutOffArray = np.ones_like(early_grid) * 0.1
 
     random_state = 42
-    n_runs = 2
+    n_runs = 20
     trainSize = 0.8
     testSize = 1 - trainSize
 
@@ -3934,54 +4265,127 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     NewData = DataWithFeaturesPerBasePair
     allRuns = NewData['run_id'].unique()
     
-#   Early prediction model training and stability analysis
-    X_early, y_early, early_runs, early_df = prepare_AggregatedEarlySignal_data_for_regressor(
+    
+    #   Early prediction model training and stability analysis, plot of all or one replicas
+    earlySeparation=False
+    if earlySeparation:
+        print("\n" + "=" * 50)
+        print(f"Early prediction model training and stability analysis for early_grid: {early_grid}")
+        print("=" * 50)
+        
+        X_early, y_early, early_runs, early_df = prepare_AggregatedEarlySignal_data_for_regressor(
+            NewData,
+            unbindingTime,
+            allRuns,
+            startCutoff=0.0,
+            timeframe_fraction=1.0
+        )
+
+        _, early_params, early_cv = train_RFRegressorModel(
+            SavePlotAdress,
+            'TUNE_EarlySignalFrameModel.mkl',
+            X_early,
+            y_early,
+            early_runs
+        )
+
+        final_early_model, best_split_model, early_metrics, early_label_df = train_stable_early_signal_model(
+            data=NewData,
+            total_sep=unbindingTime,
+            params=early_params,
+            SaveFilePath=SavePlotAdress,
+            name=Name,
+            n_runs=20,
+            startCutoff=0.0
+        )
+        # 2. Now predict one run for illustration, this is the latest total separation frame or run with longest frames
+
+        early_summary_df = build_early_signal_summary(
         NewData,
         unbindingTime,
-        allRuns,
-        startCutoff=0.0,
-        timeframe_fraction=1.0
-    )
+        model=final_early_model
+        )
 
-    _, early_params, early_cv = train_RFRegressorModel(
-        SavePlotAdress,
-        'TUNE_EarlySignalFrameModel.mkl',
-        X_early,
-        y_early,
-        early_runs
-    )
+        early_summary_df.to_csv(
+            os.path.join(SavePlotAdress, f'{Name}_AllReplicas_EarlySignalSummary.csv'),
+            index=False
+        )
 
-    final_early_model, best_split_model, early_metrics, early_label_df = train_stable_early_signal_model(
-        data=NewData,
-        total_sep=unbindingTime,
-        params=early_params,
-        SaveFilePath=SavePlotAdress,
-        name=Name,
-        n_runs=20,
-        startCutoff=0.0
-    )
-    # 2. Now predict one run for illustration
-    run_id = unbindingTime.idxmax()
+        plot_all_replicas_early_signal_summary(
+            early_summary_df,
+            SavePlotAdress,
+            Name
+        )
+        
+        plot_all_replica_illustrations = True
 
-    X_one, y_one, _, label_df = prepare_AggregatedEarlySignal_data_for_regressor(
-        NewData,
-        unbindingTime,
-        [run_id],
-        startCutoff=0.0,
-        timeframe_fraction=1.0
-    )
+        if plot_all_replica_illustrations:
+            illustration_folder = os.path.join(
+                SavePlotAdress,
+                'EarlySeparationIllustrations_AllReplicas'
+            )
+            os.makedirs(illustration_folder, exist_ok=True)
 
-    predicted_early_frame = final_early_model.predict(X_one)[0]
+            for run_id in sorted(allRuns):
+                print(f"Plotting early-separation illustration for run {run_id}")
 
-    # 3. Plot
-    plot_early_separation_illustration(
-        NewData=NewData,
-        run_id=run_id,
-        total_sep=unbindingTime,
-        predicted_early_frame=predicted_early_frame,
-        SavePlotAdress=SavePlotAdress,
-        name=Name
-    )
+                X_one, y_one, _, label_df = prepare_AggregatedEarlySignal_data_for_regressor(
+                    NewData,
+                    unbindingTime,
+                    [run_id],
+                    startCutoff=0.0,
+                    timeframe_fraction=1.0
+                )
+
+                predicted_early_frame = final_early_model.predict(X_one)[0]
+
+                plot_early_separation_illustration(
+                    NewData=NewData,
+                    run_id=run_id,
+                    total_sep=unbindingTime,
+                    predicted_early_frame=predicted_early_frame,
+                    SavePlotAdress=illustration_folder,
+                    name=Name
+                )
+
+                plt.close('all')
+        else:
+            plot_all_replicas_basepair_disconnection_heatmap(
+            NewData=NewData,
+            total_sep=unbindingTime,
+            SavePlotAdress=SavePlotAdress,
+            name=Name,
+            n_bins=100
+            )
+               
+            split_info = choose_representative_test_run_by_distribution(
+                early_summary_df,
+                n_splits=50,
+                train_size=0.8,
+                base_random_state=42
+            )
+            #run_id = unbindingTime.idxmax()
+            run_id = split_info['chosen_run']
+
+            X_one, y_one, _, label_df = prepare_AggregatedEarlySignal_data_for_regressor(
+                NewData,
+                unbindingTime,
+                [run_id],
+                startCutoff=0.0,
+                timeframe_fraction=1.0
+            )
+
+            predicted_early_frame = final_early_model.predict(X_one)[0]
+
+            # 3. Plot
+            plot_early_separation_illustration(
+                NewData=NewData,
+                run_id=run_id,
+                total_sep=unbindingTime,
+                predicted_early_frame=predicted_early_frame,
+                SavePlotAdress=SavePlotAdress,
+                name=Name
+            )
 
 #XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
     statistical_analysis=False
@@ -4036,7 +4440,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
 
         print(f"\nResults saved in:\n{descriptive_folder}")
            
-    RunsForStability=False
+    RunsForStability=RUN_TOTAL_SEPARATION_REGRESSOR
     if RunsForStability:
         print(f"Early grid: {early_grid}")
         print(f"Starting from {n_runs} runs...\n")
@@ -4105,7 +4509,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
 
         total_sep_summary_all_runs = []
         all_random_states = []
-
+        regressor_prediction_rows = []
         # ====================== Main repeated train/test loop ======================
         for run_idx in range(n_runs):
             current_rs = random_state + run_idx
@@ -4127,572 +4531,620 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                 # ==============================================================
                 # 1. Initiator classifier
                 # ==============================================================
-                X_train_cls, y_train_cls, trainRuns_cls = prepare_initiator_data_for_classifier(
-                    NewData,
-                    unbindingTime,
-                    trainRuns,
-                    startCutoff=start_pct,
-                    timeframe_fraction=pct,
-                    data_label='train classifier'
-                )
+                if RUN_INITIATOR_CLASSIFIER:
+                    X_train_cls, y_train_cls, trainRuns_cls = prepare_initiator_data_for_classifier(
+                        NewData,
+                        unbindingTime,
+                        trainRuns,
+                        startCutoff=start_pct,
+                        timeframe_fraction=pct,
+                        data_label='train classifier'
+                    )
 
-                X_test_cls, y_test_cls, testRuns_cls = prepare_initiator_data_for_classifier(
-                    NewData,
-                    unbindingTime,
-                    testRuns,
-                    startCutoff=start_pct,
-                    timeframe_fraction=pct,
-                    data_label='test classifier'
-                )
+                    X_test_cls, y_test_cls, testRuns_cls = prepare_initiator_data_for_classifier(
+                        NewData,
+                        unbindingTime,
+                        testRuns,
+                        startCutoff=start_pct,
+                        timeframe_fraction=pct,
+                        data_label='test classifier'
+                    )
 
-                if X_train_cls.empty or len(y_train_cls) == 0 or X_test_cls.empty or len(y_test_cls) == 0:
-                    raise ValueError("Classifier X or y is empty.")
+                    if X_train_cls.empty or len(y_train_cls) == 0 or X_test_cls.empty or len(y_test_cls) == 0:
+                        raise ValueError("Classifier X or y is empty.")
 
-                cls_model, cls_params, cls_cv_f1 = train_RFInitiatorClassifier(
-                    SavePlotAdress,
-                    f"InitiatorClassifier_CV_6Features_{pct:.2f}_run{current_rs}.mkl",
-                    X_train_cls,
-                    y_train_cls,
-                    trainRuns_cls
-                )
+                    cls_model, cls_params, cls_cv_f1 = train_RFInitiatorClassifier(
+                        SavePlotAdress,
+                        f"InitiatorClassifier_CV_6Features_{pct:.2f}_run{current_rs}.mkl",
+                        X_train_cls,
+                        y_train_cls,
+                        trainRuns_cls
+                    )
 
-                y_pred_train_cls = cls_model.predict(X_train_cls)
-                y_pred_test_cls = cls_model.predict(X_test_cls)
+                    y_pred_train_cls = cls_model.predict(X_train_cls)
+                    y_pred_test_cls = cls_model.predict(X_test_cls)
 
-                cls_acc_train = accuracy_score(y_train_cls, y_pred_train_cls)
-                cls_acc_test = accuracy_score(y_test_cls, y_pred_test_cls)
-                cls_f1_train = f1_score(y_train_cls, y_pred_train_cls, average='macro')
-                cls_f1_test = f1_score(y_test_cls, y_pred_test_cls, average='macro')
+                    cls_acc_train = accuracy_score(y_train_cls, y_pred_train_cls)
+                    cls_acc_test = accuracy_score(y_test_cls, y_pred_test_cls)
+                    cls_f1_train = f1_score(y_train_cls, y_pred_train_cls, average='macro')
+                    cls_f1_test = f1_score(y_test_cls, y_pred_test_cls, average='macro')
 
-                cls_acc_train_by_pct[pct].append(cls_acc_train)
-                cls_acc_test_by_pct[pct].append(cls_acc_test)
-                cls_f1_train_by_pct[pct].append(cls_f1_train)
-                cls_f1_test_by_pct[pct].append(cls_f1_test)
+                    cls_acc_train_by_pct[pct].append(cls_acc_train)
+                    cls_acc_test_by_pct[pct].append(cls_acc_test)
+                    cls_f1_train_by_pct[pct].append(cls_f1_train)
+                    cls_f1_test_by_pct[pct].append(cls_f1_test)
 
-                classifier_metric_rows.append({
-                    'run_idx': run_idx + 1,
-                    'random_state': current_rs,
-                    'segment': segment_label,
-                    'pct': pct,
-                    'train_accuracy': cls_acc_train,
-                    'test_accuracy': cls_acc_test,
-                    'train_f1_macro': cls_f1_train,
-                    'test_f1_macro': cls_f1_test,
-                })
-
-                classifier_param_rows.append({
-                    'run_idx': run_idx + 1,
-                    'random_state': current_rs,
-                    'segment': segment_label,
-                    'pct': pct,
-                    'cv_f1_macro': cls_cv_f1,
-                    **cls_params
-                })
-
-                if cls_f1_test > best_classifier_models[pct]['score']:
-                    best_classifier_models[pct] = {
-                        'score': cls_f1_test,
-                        'model': cls_model,
+                    classifier_metric_rows.append({
                         'run_idx': run_idx + 1,
                         'random_state': current_rs,
-                        'segment': segment_label
-                    }
+                        'segment': segment_label,
+                        'pct': pct,
+                        'train_accuracy': cls_acc_train,
+                        'test_accuracy': cls_acc_test,
+                        'train_f1_macro': cls_f1_train,
+                        'test_f1_macro': cls_f1_test,
+                    })
 
-                print(
-                    f"Initiator Classifier | "
-                    f"Train Acc: {cls_acc_train:.4f} | Test Acc: {cls_acc_test:.4f} | "
-                    f"Train F1: {cls_f1_train:.4f} | Test F1: {cls_f1_test:.4f}"
-                )
+                    classifier_param_rows.append({
+                        'run_idx': run_idx + 1,
+                        'random_state': current_rs,
+                        'segment': segment_label,
+                        'pct': pct,
+                        'cv_f1_macro': cls_cv_f1,
+                        **cls_params
+                    })
+
+                    if cls_f1_test > best_classifier_models[pct]['score']:
+                        best_classifier_models[pct] = {
+                            'score': cls_f1_test,
+                            'model': cls_model,
+                            'run_idx': run_idx + 1,
+                            'random_state': current_rs,
+                            'segment': segment_label
+                        }
+
+                    print(
+                        f"Initiator Classifier | "
+                        f"Train Acc: {cls_acc_train:.4f} | Test Acc: {cls_acc_test:.4f} | "
+                        f"Train F1: {cls_f1_train:.4f} | Test F1: {cls_f1_test:.4f}"
+                    )
 
                 # ==============================================================
                 # 2. Sequence-rank regressor
                 # ==============================================================
-                X_train_seq, y_train_seq, trainRuns_seq = prepare_sequence_rank_data_for_regressor(
-                    NewData,
-                    unbindingTime,
-                    trainRuns,
-                    startCutoff=start_pct,
-                    timeframe_fraction=pct,
-                    data_label='train sequence'
-                )
+                if RUN_SEQUENCE_RANK_MODEL:
+                    X_train_seq, y_train_seq, trainRuns_seq = prepare_sequence_rank_data_for_regressor(
+                        NewData,
+                        unbindingTime,
+                        trainRuns,
+                        startCutoff=start_pct,
+                        timeframe_fraction=pct,
+                        data_label='train sequence'
+                    )
 
-                X_test_seq, y_test_seq, testRuns_seq = prepare_sequence_rank_data_for_regressor(
-                    NewData,
-                    unbindingTime,
-                    testRuns,
-                    startCutoff=start_pct,
-                    timeframe_fraction=pct,
-                    data_label='test sequence'
-                )
+                    X_test_seq, y_test_seq, testRuns_seq = prepare_sequence_rank_data_for_regressor(
+                        NewData,
+                        unbindingTime,
+                        testRuns,
+                        startCutoff=start_pct,
+                        timeframe_fraction=pct,
+                        data_label='test sequence'
+                    )
 
-                if X_train_seq.empty or len(y_train_seq) == 0 or X_test_seq.empty or len(y_test_seq) == 0:
-                    raise ValueError("Sequence X or y is empty.")
+                    if X_train_seq.empty or len(y_train_seq) == 0 or X_test_seq.empty or len(y_test_seq) == 0:
+                        raise ValueError("Sequence X or y is empty.")
 
-                seq_model, seq_params, seq_cv_r2 = train_RFSequenceModel(
-                    SavePlotAdress,
-                    f"Sequence_CV_6Features_{pct:.2f}_run{current_rs}.mkl",
-                    X_train_seq,
-                    y_train_seq,
-                    trainRuns_seq
-                )
+                    seq_model, seq_params, seq_cv_r2 = train_RFSequenceModel(
+                        SavePlotAdress,
+                        f"Sequence_CV_6Features_{pct:.2f}_run{current_rs}.mkl",
+                        X_train_seq,
+                        y_train_seq,
+                        trainRuns_seq
+                    )
 
-                y_pred_train_seq = seq_model.predict(X_train_seq)
-                y_pred_test_seq = seq_model.predict(X_test_seq)
+                    y_pred_train_seq = seq_model.predict(X_train_seq)
+                    y_pred_test_seq = seq_model.predict(X_test_seq)
 
-                seq_r2_train = np.mean([
-                    r2_score(y_train_seq[:, j], y_pred_train_seq[:, j])
-                    for j in range(10)
-                ])
+                    seq_r2_train = np.mean([
+                        r2_score(y_train_seq[:, j], y_pred_train_seq[:, j])
+                        for j in range(10)
+                    ])
 
-                seq_r2_test = np.mean([
-                    r2_score(y_test_seq[:, j], y_pred_test_seq[:, j])
-                    for j in range(10)
-                ])
+                    seq_r2_test = np.mean([
+                        r2_score(y_test_seq[:, j], y_pred_test_seq[:, j])
+                        for j in range(10)
+                    ])
 
-                seq_mae_train = np.mean([
-                    mean_absolute_error(y_train_seq[:, j], y_pred_train_seq[:, j])
-                    for j in range(10)
-                ])
+                    seq_mae_train = np.mean([
+                        mean_absolute_error(y_train_seq[:, j], y_pred_train_seq[:, j])
+                        for j in range(10)
+                    ])
 
-                seq_mae_test = np.mean([
-                    mean_absolute_error(y_test_seq[:, j], y_pred_test_seq[:, j])
-                    for j in range(10)
-                ])
+                    seq_mae_test = np.mean([
+                        mean_absolute_error(y_test_seq[:, j], y_pred_test_seq[:, j])
+                        for j in range(10)
+                    ])
 
-                seq_r2_train_by_pct[pct].append(seq_r2_train)
-                seq_r2_test_by_pct[pct].append(seq_r2_test)
-                seq_mae_train_by_pct[pct].append(seq_mae_train)
-                seq_mae_test_by_pct[pct].append(seq_mae_test)
+                    seq_r2_train_by_pct[pct].append(seq_r2_train)
+                    seq_r2_test_by_pct[pct].append(seq_r2_test)
+                    seq_mae_train_by_pct[pct].append(seq_mae_train)
+                    seq_mae_test_by_pct[pct].append(seq_mae_test)
 
-                sequence_metric_rows.append({
-                    'run_idx': run_idx + 1,
-                    'random_state': current_rs,
-                    'segment': segment_label,
-                    'pct': pct,
-                    'train_r2': seq_r2_train,
-                    'test_r2': seq_r2_test,
-                    'train_mae': seq_mae_train,
-                    'test_mae': seq_mae_test,
-                })
-
-                sequence_param_rows.append({
-                    'run_idx': run_idx + 1,
-                    'random_state': current_rs,
-                    'segment': segment_label,
-                    'pct': pct,
-                    'cv_r2': seq_cv_r2,
-                    **seq_params
-                })
-
-                if seq_r2_test > best_sequence_models[pct]['score']:
-                    best_sequence_models[pct] = {
-                        'score': seq_r2_test,
-                        'model': seq_model,
+                    sequence_metric_rows.append({
                         'run_idx': run_idx + 1,
                         'random_state': current_rs,
-                        'segment': segment_label
-                    }
+                        'segment': segment_label,
+                        'pct': pct,
+                        'train_r2': seq_r2_train,
+                        'test_r2': seq_r2_test,
+                        'train_mae': seq_mae_train,
+                        'test_mae': seq_mae_test,
+                    })
 
-                for idx, run_id in enumerate(trainRuns_seq):
-                    seq_train_preds_by_run.setdefault(run_id, []).append(y_pred_train_seq[idx])
-                    seq_train_true_by_run.setdefault(run_id, y_train_seq[idx])
+                    sequence_param_rows.append({
+                        'run_idx': run_idx + 1,
+                        'random_state': current_rs,
+                        'segment': segment_label,
+                        'pct': pct,
+                        'cv_r2': seq_cv_r2,
+                        **seq_params
+                    })
 
-                for idx, run_id in enumerate(testRuns_seq):
-                    seq_test_preds_by_run.setdefault(run_id, []).append(y_pred_test_seq[idx])
-                    seq_test_true_by_run.setdefault(run_id, y_test_seq[idx])
+                    if seq_r2_test > best_sequence_models[pct]['score']:
+                        best_sequence_models[pct] = {
+                            'score': seq_r2_test,
+                            'model': seq_model,
+                            'run_idx': run_idx + 1,
+                            'random_state': current_rs,
+                            'segment': segment_label
+                        }
 
-                    seq_test_preds_by_pct[pct].setdefault(run_id, []).append(y_pred_test_seq[idx])
-                    seq_test_true_by_pct[pct].setdefault(run_id, y_test_seq[idx])
+                    for idx, run_id in enumerate(trainRuns_seq):
+                        seq_train_preds_by_run.setdefault(run_id, []).append(y_pred_train_seq[idx])
+                        seq_train_true_by_run.setdefault(run_id, y_train_seq[idx])
 
-                if hasattr(seq_model, 'feature_importances_'):
-                    seq_importance_series = pd.Series(
-                        seq_model.feature_importances_,
-                        index=X_train_seq.columns
+                    for idx, run_id in enumerate(testRuns_seq):
+                        seq_test_preds_by_run.setdefault(run_id, []).append(y_pred_test_seq[idx])
+                        seq_test_true_by_run.setdefault(run_id, y_test_seq[idx])
+
+                        seq_test_preds_by_pct[pct].setdefault(run_id, []).append(y_pred_test_seq[idx])
+                        seq_test_true_by_pct[pct].setdefault(run_id, y_test_seq[idx])
+
+                    if hasattr(seq_model, 'feature_importances_'):
+                        seq_importance_series = pd.Series(
+                            seq_model.feature_importances_,
+                            index=X_train_seq.columns
+                        )
+                    elif hasattr(seq_model, 'estimators_'):
+                        seq_importance_series = pd.Series(
+                            np.mean([est.feature_importances_ for est in seq_model.estimators_], axis=0),
+                            index=X_train_seq.columns
+                        )
+                    else:
+                        seq_importance_series = pd.Series(
+                            np.zeros(X_train_seq.shape[1]),
+                            index=X_train_seq.columns
+                        )
+
+                    seq_importances_train_by_pct[pct].append(seq_importance_series)
+                    seq_importances_test_by_pct[pct].append(seq_importance_series.copy())
+                    final_sequence_model = seq_model
+
+                    print(
+                        f"Sequence Regressor | "
+                        f"Train R2: {seq_r2_train:.4f} | Test R2: {seq_r2_test:.4f} | "
+                        f"Train MAE: {seq_mae_train:.4f} | Test MAE: {seq_mae_test:.4f}"
                     )
-                elif hasattr(seq_model, 'estimators_'):
-                    seq_importance_series = pd.Series(
-                        np.mean([est.feature_importances_ for est in seq_model.estimators_], axis=0),
-                        index=X_train_seq.columns
-                    )
-                else:
-                    seq_importance_series = pd.Series(
-                        np.zeros(X_train_seq.shape[1]),
-                        index=X_train_seq.columns
-                    )
-
-                seq_importances_train_by_pct[pct].append(seq_importance_series)
-                seq_importances_test_by_pct[pct].append(seq_importance_series.copy())
-                final_sequence_model = seq_model
-
-                print(
-                    f"Sequence Regressor | "
-                    f"Train R2: {seq_r2_train:.4f} | Test R2: {seq_r2_test:.4f} | "
-                    f"Train MAE: {seq_mae_train:.4f} | Test MAE: {seq_mae_test:.4f}"
-                )
 
                 # ==============================================================
                 # 3. Total-separation regressor
                 # ==============================================================
-                X_train_reg, y_train_reg, trainRuns_reg = prepare_AggregatedSequence_data_for_regressor(
+                if RUN_TOTAL_SEPARATION_REGRESSOR:
+                    X_train_reg, y_train_reg, trainRuns_reg = prepare_AggregatedSequence_data_for_regressor(
                     NewData,
                     unbindingTime,
                     trainRuns,
                     startCutoff=start_pct,
                     timeframe_fraction=pct
-                )
-
-                X_test_reg, y_test_reg, testRuns_reg = prepare_AggregatedSequence_data_for_regressor(
-                    NewData,
-                    unbindingTime,
-                    testRuns,
-                    startCutoff=start_pct,
-                    timeframe_fraction=pct
-                )
-
-                if X_train_reg.empty or y_train_reg.empty or X_test_reg.empty or y_test_reg.empty:
-                    raise ValueError("Regressor X or y is empty.")
-
-                reg_model, reg_params, reg_cv_r2 = train_RFRegressorModel(
-                    SavePlotAdress,
-                    f"Regressor_CV_6Features_{pct:.2f}_run{current_rs}.mkl",
-                    X_train_reg,
-                    y_train_reg,
-                    trainRuns_reg
-                )
-
-                y_pred_train_reg = reg_model.predict(X_train_reg)
-                y_pred_test_reg = reg_model.predict(X_test_reg)
-
-                reg_r2_train = r2_score(y_train_reg, y_pred_train_reg)
-                reg_r2_test = r2_score(y_test_reg, y_pred_test_reg)
-                reg_mae_train = mean_absolute_error(y_train_reg, y_pred_train_reg)
-                reg_mae_test = mean_absolute_error(y_test_reg, y_pred_test_reg)
-
-                reg_r2_train_by_pct[pct].append(reg_r2_train)
-                reg_r2_test_by_pct[pct].append(reg_r2_test)
-                reg_mae_train_by_pct[pct].append(reg_mae_train)
-                reg_mae_test_by_pct[pct].append(reg_mae_test)
-
-                regressor_metric_rows.append({
-                    'run_idx': run_idx + 1,
-                    'random_state': current_rs,
-                    'segment': segment_label,
-                    'pct': pct,
-                    'train_r2': reg_r2_train,
-                    'test_r2': reg_r2_test,
-                    'train_mae': reg_mae_train,
-                    'test_mae': reg_mae_test,
-                })
-
-                regressor_param_rows.append({
-                    'run_idx': run_idx + 1,
-                    'random_state': current_rs,
-                    'segment': segment_label,
-                    'pct': pct,
-                    'cv_r2': reg_cv_r2,
-                    **reg_params
-                })
-
-                if reg_r2_test > best_regressor_models[pct]['score']:
-                    best_regressor_models[pct] = {
-                        'score': reg_r2_test,
-                        'model': reg_model,
-                        'run_idx': run_idx + 1,
-                        'random_state': current_rs,
-                        'segment': segment_label
-                    }
-
-                for idx, run_id in enumerate(testRuns_reg):
-                    reg_test_preds_by_pct[pct].setdefault(run_id, []).append(y_pred_test_reg[idx])
-                    reg_test_true_by_pct[pct].setdefault(run_id, y_test_reg.iloc[idx])
-
-                if pct == 1.0:
-                    summary_df, best_info = predict_total_separation_summary(
-                        data=NewData,
-                        LoadedModel=reg_model,
-                        total_sep=unbindingTime,
-                        SaveFilePath=SavePlotAdress,
-                        name=f'RFR_TotalSeparationSummary_{pct:.2f}_run{current_rs}',
-                        early_grid=[1.0],
-                        target_r2=0.7,
-                        plot=False
                     )
-                    summary_df['run_idx'] = run_idx + 1
-                    summary_df['random_state'] = current_rs
-                    summary_df['segment'] = '10-100%'
-                    total_sep_summary_all_runs.append(summary_df)
 
-                if reg_r2_test < 0.2:
-                    print(f"\nLOW REGRESSOR TEST R2 DETECTED -> RUN {run_idx + 1} | {segment_label}")
-                    print(f"Train R2 = {reg_r2_train:.4f} | Test R2 = {reg_r2_test:.4f}")
-                    print(f"Train MAE = {reg_mae_train:.4f} | Test MAE = {reg_mae_test:.4f}")
+                    X_test_reg, y_test_reg, testRuns_reg = prepare_AggregatedSequence_data_for_regressor(
+                        NewData,
+                        unbindingTime,
+                        testRuns,
+                        startCutoff=start_pct,
+                        timeframe_fraction=pct
+                    )
 
-                    reg_residuals = y_test_reg.values - y_pred_test_reg
-                    reg_abs_errors = np.abs(reg_residuals)
+                    if X_train_reg.empty or y_train_reg.empty or X_test_reg.empty or y_test_reg.empty:
+                        raise ValueError("Regressor X or y is empty.")
 
-                    print("\nRegressor diagnostics:")
-                    print(f"   MAE  = {mean_absolute_error(y_test_reg, y_pred_test_reg):.4f}")
-                    print(f"   RMSE = {np.sqrt(mean_squared_error(y_test_reg, y_pred_test_reg)):.4f}")
-                    print(f"   Mean residual = {reg_residuals.mean():.4f}")
-                    print(f"   Std residual  = {reg_residuals.std():.4f}")
+                    reg_model, reg_params, reg_cv_r2 = train_RFRegressorModel(
+                        SavePlotAdress,
+                        f"Regressor_CV_6Features_{pct:.2f}_run{current_rs}.mkl",
+                        X_train_reg,
+                        y_train_reg,
+                        trainRuns_reg
+                    )                                               
 
-                    detailed_df = pd.DataFrame({
-                        'run_id': testRuns_reg,
-                        'true_unbinding_frame': y_test_reg.values,
-                        'pred_unbinding_frame': y_pred_test_reg,
-                        'abs_error': reg_abs_errors
-                    })
+                    y_pred_train_reg = reg_model.predict(X_train_reg)
+                    y_pred_test_reg = reg_model.predict(X_test_reg)
 
-                    bad_file = f'BadRegressorSplit_Details_run{run_idx + 1}_pct{pct * 100:.0f}_rs{current_rs}.csv'
-                    detailed_df.to_csv(bad_file, index=False)
-                    print(f"Saved regressor diagnostics to {bad_file}")
+                    reg_r2_train = r2_score(y_train_reg, y_pred_train_reg)
+                    reg_r2_test = r2_score(y_test_reg, y_pred_test_reg)
+                    reg_mae_train = mean_absolute_error(y_train_reg, y_pred_train_reg)
+                    reg_mae_test = mean_absolute_error(y_test_reg, y_pred_test_reg)
 
-                    regressor_bad_cases.append({
+                    reg_r2_train_by_pct[pct].append(reg_r2_train)
+                    reg_r2_test_by_pct[pct].append(reg_r2_test)
+                    reg_mae_train_by_pct[pct].append(reg_mae_train)
+                    reg_mae_test_by_pct[pct].append(reg_mae_test)
+
+                    regressor_metric_rows.append({
                         'run_idx': run_idx + 1,
-                        'pct': pct,
-                        'segment': segment_label,
                         'random_state': current_rs,
+                        'segment': segment_label,
+                        'pct': pct,
                         'train_r2': reg_r2_train,
                         'test_r2': reg_r2_test,
                         'train_mae': reg_mae_train,
                         'test_mae': reg_mae_test,
                     })
 
-                    if reg_r2_test < most_negative_regressor['test_r2']:
-                        most_negative_regressor = {
-                            'test_r2': reg_r2_test,
+                    regressor_param_rows.append({
+                        'run_idx': run_idx + 1,
+                        'random_state': current_rs,
+                        'segment': segment_label,
+                        'pct': pct,
+                        'cv_r2': reg_cv_r2,
+                        **reg_params
+                    })
+
+                    if reg_r2_test > best_regressor_models[pct]['score']:
+                        best_regressor_models[pct] = {
+                            'score': reg_r2_test,
+                            'model': reg_model,
                             'run_idx': run_idx + 1,
-                            'pct': pct,
                             'random_state': current_rs,
+                            'segment': segment_label
                         }
 
-                print(
-                    f"Total-Separation Regressor | "
-                    f"Train R2: {reg_r2_train:.4f} | Test R2: {reg_r2_test:.4f} | "
-                    f"Train MAE: {reg_mae_train:.4f} | Test MAE: {reg_mae_test:.4f}"
-                )
+                    for idx, run_id in enumerate(testRuns_reg):
+                        reg_test_preds_by_pct[pct].setdefault(run_id, []).append(y_pred_test_reg[idx])
+                        reg_test_true_by_pct[pct].setdefault(run_id, y_test_reg.iloc[idx])
 
-        # ====================== Save classifier summaries ======================
-        classifier_metrics_df = pd.DataFrame(classifier_metric_rows)
-        classifier_params_df = pd.DataFrame(classifier_param_rows)
+                    for rid, y_true_val, y_pred_val in zip(testRuns_reg, y_test_reg, y_pred_test_reg):
+                        regressor_prediction_rows.append({
+                            'run_idx': run_idx + 1,
+                            'random_state': current_rs,
+                            'segment': segment_label,
+                            'pct': pct,
+                            'run_id': rid,
+                            'simulated_time_to_dissociation': float(y_true_val),
+                            'predicted_time_to_dissociation': float(y_pred_val),
+                        })
+                        
+                    if pct == 1.0:    
+                        summary_df, best_info = predict_total_separation_summary(
+                            data=NewData,
+                            LoadedModel=reg_model,
+                            total_sep=unbindingTime,
+                            SaveFilePath=SavePlotAdress,
+                            name=f'RFR_TotalSeparationSummary_{pct:.2f}_run{current_rs}',
+                            early_grid=[1.0],
+                            target_r2=0.7,
+                            plot=False
+                        )
+                        summary_df['run_idx'] = run_idx + 1
+                        summary_df['random_state'] = current_rs
+                        summary_df['segment'] = '10-100%'
+                        total_sep_summary_all_runs.append(summary_df)
 
-        classifier_summary = classifier_metrics_df.groupby('segment').agg(
-            n_runs=('run_idx', 'count'),
-            test_accuracy_mean=('test_accuracy', 'mean'),
-            test_accuracy_std=('test_accuracy', 'std'),
-            test_f1_macro_mean=('test_f1_macro', 'mean'),
-            test_f1_macro_std=('test_f1_macro', 'std'),
-            train_accuracy_mean=('train_accuracy', 'mean'),
-            train_f1_macro_mean=('train_f1_macro', 'mean'),
-        ).reset_index()
+                    if reg_r2_test < 0.2:
+                        print(f"\nLOW REGRESSOR TEST R2 DETECTED -> RUN {run_idx + 1} | {segment_label}")
+                        print(f"Train R2 = {reg_r2_train:.4f} | Test R2 = {reg_r2_test:.4f}")
+                        print(f"Train MAE = {reg_mae_train:.4f} | Test MAE = {reg_mae_test:.4f}")
 
-        classifier_metrics_df.to_csv(os.path.join(SavePlotAdress, 'InitiatorClassifier_AllRuns.csv'), index=False)
-        classifier_params_df.to_csv(os.path.join(SavePlotAdress, 'InitiatorClassifier_SelectedParams_AllRuns.csv'), index=False)
-        classifier_summary.to_csv(os.path.join(SavePlotAdress, 'InitiatorClassifier_AverageResults.csv'), index=False)
+                        reg_residuals = y_test_reg.values - y_pred_test_reg
+                        reg_abs_errors = np.abs(reg_residuals)
 
-        print("\nInitiator classifier average results:")
-        print(classifier_summary.round(4).to_string(index=False))
+                        print("\nRegressor diagnostics:")
+                        print(f"   MAE  = {mean_absolute_error(y_test_reg, y_pred_test_reg):.4f}")
+                        print(f"   RMSE = {np.sqrt(mean_squared_error(y_test_reg, y_pred_test_reg)):.4f}")
+                        print(f"   Mean residual = {reg_residuals.mean():.4f}")
+                        print(f"   Std residual  = {reg_residuals.std():.4f}")
 
-        for pct, info in best_classifier_models.items():
-            if info['model'] is None:
-                continue
-            segment_label = f"10-{int(pct * 100)}%"
-            save_path = os.path.join(
-                SavePlotAdress,
-                f"BestInitiatorClassifier_{segment_label.replace('%', 'pct')}_F1_{info['score']:.3f}.mkl"
+                        detailed_df = pd.DataFrame({
+                            'run_id': testRuns_reg,
+                            'true_unbinding_frame': y_test_reg.values,
+                            'pred_unbinding_frame': y_pred_test_reg,
+                            'abs_error': reg_abs_errors
+                        })
+
+                        bad_file = f'BadRegressorSplit_Details_run{run_idx + 1}_pct{pct * 100:.0f}_rs{current_rs}.csv'
+                        detailed_df.to_csv(bad_file, index=False)
+                        print(f"Saved regressor diagnostics to {bad_file}")
+
+                        regressor_bad_cases.append({
+                            'run_idx': run_idx + 1,
+                            'pct': pct,
+                            'segment': segment_label,
+                            'random_state': current_rs,
+                            'train_r2': reg_r2_train,
+                            'test_r2': reg_r2_test,
+                            'train_mae': reg_mae_train,
+                            'test_mae': reg_mae_test,
+                        })
+
+                        if reg_r2_test < most_negative_regressor['test_r2']:
+                            most_negative_regressor = {
+                                'test_r2': reg_r2_test,
+                                'run_idx': run_idx + 1,
+                                'pct': pct,
+                                'random_state': current_rs,
+                            }
+
+                    print(
+                        f"Total-Separation Regressor | "
+                        f"Train R2: {reg_r2_train:.4f} | Test R2: {reg_r2_test:.4f} | "
+                        f"Train MAE: {reg_mae_train:.4f} | Test MAE: {reg_mae_test:.4f}"
+                    )
+            # End of pct loop
+        # End of run loop
+        # ====================== Save regressor summaries ======================
+        if RUN_TOTAL_SEPARATION_REGRESSOR: 
+            regressor_predictions_df = pd.DataFrame(regressor_prediction_rows)
+            regressor_predictions_df.to_csv(
+                os.path.join(SavePlotAdress, 'Regressor_TestPredictions_AllWindows.csv'),
+                index=False
             )
-            joblib.dump(info['model'], save_path)
-            print(f"Best initiator classifier saved: {save_path}")
+            regressor_metrics_df = pd.DataFrame(regressor_metric_rows)
+            regressor_params_df = pd.DataFrame(regressor_param_rows)
+
+            regressor_summary = regressor_metrics_df.groupby('segment').agg(
+                pct=('pct', 'first'),
+                n_runs=('run_idx', 'count'),
+                test_r2_mean=('test_r2', 'mean'),
+                test_r2_std=('test_r2', 'std'),
+                test_mae_mean=('test_mae', 'mean'),
+                test_mae_std=('test_mae', 'std'),
+                train_r2_mean=('train_r2', 'mean'),
+                train_mae_mean=('train_mae', 'mean'),
+            ).reset_index()
+
+            regressor_metrics_df.to_csv(os.path.join(SavePlotAdress, 'Regressor_AllRuns.csv'), index=False)
+            regressor_params_df.to_csv(os.path.join(SavePlotAdress, 'Regressor_SelectedParams_AllRuns.csv'), index=False)
+            regressor_summary.to_csv(os.path.join(SavePlotAdress, 'Regressor_AverageResults.csv'), index=False)
+
+            print("\nRegressor average results:")
+            print(regressor_summary.round(4).to_string(index=False))
+            
+        #Answering Q1 or/and Q2 with predicted-vs-simulated plots for selected runs/windows
+        if ANSWER_Q1_FULL_TRAJECTORY:
+            full_df = regressor_predictions_df[regressor_predictions_df['pct'] == 1.0].copy()
+            plot_predicted_vs_simulated_dissociation(
+                full_df,
+                SavePlotAdress,
+                f'{Name}_FullTrajectory'
+            )
+
+        if ANSWER_Q2_EARLY_WINDOW:
+            target_r2 = 0.7
+            early_candidates = regressor_summary[regressor_summary['pct'] < 1.0].copy()
+            good = early_candidates[early_candidates['test_r2_mean'] >= target_r2]
+
+            if not good.empty:
+                selected_row = good.sort_values('pct').iloc[0]
+            else:
+                selected_row = early_candidates.sort_values('test_r2_mean', ascending=False).iloc[0]
+
+            selected_pct = selected_row['pct']
+            selected_segment = selected_row['segment']
+
+            selected_df = regressor_predictions_df[
+                regressor_predictions_df['pct'] == selected_pct
+            ].copy()
+
+            plot_predicted_vs_simulated_dissociation(
+                selected_df,
+                SavePlotAdress,
+                f'{Name}_{selected_segment}_EarlyWindow'
+            )            
+        # ====================== Save classifier summaries ======================
+        if RUN_INITIATOR_CLASSIFIER:
+            classifier_metrics_df = pd.DataFrame(classifier_metric_rows)
+            classifier_params_df = pd.DataFrame(classifier_param_rows)
+
+            classifier_summary = classifier_metrics_df.groupby('segment').agg(
+                n_runs=('run_idx', 'count'),
+                test_accuracy_mean=('test_accuracy', 'mean'),
+                test_accuracy_std=('test_accuracy', 'std'),
+                test_f1_macro_mean=('test_f1_macro', 'mean'),
+                test_f1_macro_std=('test_f1_macro', 'std'),
+                train_accuracy_mean=('train_accuracy', 'mean'),
+                train_f1_macro_mean=('train_f1_macro', 'mean'),
+            ).reset_index()
+
+            classifier_metrics_df.to_csv(os.path.join(SavePlotAdress, 'InitiatorClassifier_AllRuns.csv'), index=False)
+            classifier_params_df.to_csv(os.path.join(SavePlotAdress, 'InitiatorClassifier_SelectedParams_AllRuns.csv'), index=False)
+            classifier_summary.to_csv(os.path.join(SavePlotAdress, 'InitiatorClassifier_AverageResults.csv'), index=False)
+
+            print("\nInitiator classifier average results:")
+            print(classifier_summary.round(4).to_string(index=False))
+
+            for pct, info in best_classifier_models.items():
+                if info['model'] is None:
+                    continue
+                segment_label = f"10-{int(pct * 100)}%"
+                save_path = os.path.join(
+                    SavePlotAdress,
+                    f"BestInitiatorClassifier_{segment_label.replace('%', 'pct')}_F1_{info['score']:.3f}.mkl"
+                )
+                joblib.dump(info['model'], save_path)
+                print(f"Best initiator classifier saved: {save_path}")
 
         # ====================== Save sequence summaries ======================
-        sequence_metrics_df = pd.DataFrame(sequence_metric_rows)
-        sequence_params_df = pd.DataFrame(sequence_param_rows)
+        if RUN_SEQUENCE_RANK_MODEL:
+            sequence_metrics_df = pd.DataFrame(sequence_metric_rows)
+            sequence_params_df = pd.DataFrame(sequence_param_rows)
 
-        sequence_summary = sequence_metrics_df.groupby('segment').agg(
-            n_runs=('run_idx', 'count'),
-            test_r2_mean=('test_r2', 'mean'),
-            test_r2_std=('test_r2', 'std'),
-            test_mae_mean=('test_mae', 'mean'),
-            test_mae_std=('test_mae', 'std'),
-            train_r2_mean=('train_r2', 'mean'),
-            train_mae_mean=('train_mae', 'mean'),
-        ).reset_index()
+            sequence_summary = sequence_metrics_df.groupby('segment').agg(
+                n_runs=('run_idx', 'count'),
+                test_r2_mean=('test_r2', 'mean'),
+                test_r2_std=('test_r2', 'std'),
+                test_mae_mean=('test_mae', 'mean'),
+                test_mae_std=('test_mae', 'std'),
+                train_r2_mean=('train_r2', 'mean'),
+                train_mae_mean=('train_mae', 'mean'),
+            ).reset_index()
 
-        sequence_metrics_df.to_csv(os.path.join(SavePlotAdress, 'Sequence_AllRuns.csv'), index=False)
-        sequence_params_df.to_csv(os.path.join(SavePlotAdress, 'Sequence_SelectedParams_AllRuns.csv'), index=False)
-        sequence_summary.to_csv(os.path.join(SavePlotAdress, 'Sequence_AverageResults.csv'), index=False)
+            sequence_metrics_df.to_csv(os.path.join(SavePlotAdress, 'Sequence_AllRuns.csv'), index=False)
+            sequence_params_df.to_csv(os.path.join(SavePlotAdress, 'Sequence_SelectedParams_AllRuns.csv'), index=False)
+            sequence_summary.to_csv(os.path.join(SavePlotAdress, 'Sequence_AverageResults.csv'), index=False)
 
-        print("\nSequence average results:")
-        print(sequence_summary.round(4).to_string(index=False))
+            print("\nSequence average results:")
+            print(sequence_summary.round(4).to_string(index=False))
 
-        for pct, info in best_sequence_models.items():
-            if info['model'] is None:
-                continue
-            segment_label = f"10-{int(pct * 100)}%"
-            save_path = os.path.join(
-                SavePlotAdress,
-                f"BestSequenceModel_{segment_label.replace('%', 'pct')}_R2_{info['score']:.3f}.mkl"
-            )
-            joblib.dump(info['model'], save_path)
-            print(f"Best sequence model saved: {save_path}")
+            for pct, info in best_sequence_models.items():
+                if info['model'] is None:
+                    continue
+                segment_label = f"10-{int(pct * 100)}%"
+                save_path = os.path.join(
+                    SavePlotAdress,
+                    f"BestSequenceModel_{segment_label.replace('%', 'pct')}_R2_{info['score']:.3f}.mkl"
+                )
+                joblib.dump(info['model'], save_path)
+                print(f"Best sequence model saved: {save_path}")
 
-        # ====================== Save regressor summaries ======================
-        regressor_metrics_df = pd.DataFrame(regressor_metric_rows)
-        regressor_params_df = pd.DataFrame(regressor_param_rows)
-
-        regressor_summary = regressor_metrics_df.groupby('segment').agg(
-            n_runs=('run_idx', 'count'),
-            test_r2_mean=('test_r2', 'mean'),
-            test_r2_std=('test_r2', 'std'),
-            test_mae_mean=('test_mae', 'mean'),
-            test_mae_std=('test_mae', 'std'),
-            train_r2_mean=('train_r2', 'mean'),
-            train_mae_mean=('train_mae', 'mean'),
-        ).reset_index()
-
-        regressor_metrics_df.to_csv(os.path.join(SavePlotAdress, 'Regressor_AllRuns.csv'), index=False)
-        regressor_params_df.to_csv(os.path.join(SavePlotAdress, 'Regressor_SelectedParams_AllRuns.csv'), index=False)
-        regressor_summary.to_csv(os.path.join(SavePlotAdress, 'Regressor_AverageResults.csv'), index=False)
-
-        print("\nRegressor average results:")
-        print(regressor_summary.round(4).to_string(index=False))
-
-        for pct, info in best_regressor_models.items():
-            if info['model'] is None:
-                continue
-            segment_label = f"10-{int(pct * 100)}%"
-            save_path = os.path.join(
-                SavePlotAdress,
-                f"BestRegressorModel_{segment_label.replace('%', 'pct')}_R2_{info['score']:.3f}.mkl"
-            )
-            joblib.dump(info['model'], save_path)
-            print(f"Best regressor model saved: {save_path}")
 
         # ====================== Cumulative sequence evaluation ======================
-        cumulative_sequence_rows = []
+        if RUN_SEQUENCE_AGGREGATED_EVAL and RUN_SEQUENCE_RANK_MODEL:
+            cumulative_sequence_rows = []
 
-        for pct in early_grid:
-            segment_label = f"10-{int(pct * 100)}%"
+            for pct in early_grid:
+                segment_label = f"10-{int(pct * 100)}%"
+
+                for method in ['mean', 'mode']:
+                    y_pred_agg, y_true_agg, run_ids_agg = build_aggregated_dataset(
+                        seq_test_preds_by_pct[pct],
+                        seq_test_true_by_pct[pct],
+                        method=method
+                    )
+
+                    if y_pred_agg.size == 0:
+                        continue
+
+                    cumulative_r2 = np.mean([
+                        r2_score(y_true_agg[:, j], y_pred_agg[:, j])
+                        for j in range(10)
+                    ])
+
+                    cumulative_mae = np.mean([
+                        mean_absolute_error(y_true_agg[:, j], y_pred_agg[:, j])
+                        for j in range(10)
+                    ])
+
+                    cumulative_sequence_rows.append({
+                        'segment': segment_label,
+                        'method': method,
+                        'n_unique_test_runs': len(run_ids_agg),
+                        'cumulative_r2': cumulative_r2,
+                        'cumulative_mae': cumulative_mae,
+                    })
+
+            cumulative_sequence_df = pd.DataFrame(cumulative_sequence_rows)
+            cumulative_sequence_df.to_csv(
+                os.path.join(SavePlotAdress, 'Sequence_CumulativeOutOfSampleResults.csv'),
+                index=False
+            )
+
+            print("\nCumulative sequence results:")
+            print(cumulative_sequence_df.round(4).to_string(index=False))
+
+        # ====================== Aggregated sequence feature importance ======================
+        if RUN_SEQUENCE_FEATURE_IMPORTANCE and RUN_SEQUENCE_RANK_MODEL:
+            print("\n" + "=" * 70)
+            print("AGGREGATED SEQUENCE FEATURE IMPORTANCE PLOTS")
+            print("=" * 70)
+
+            for pct in early_grid:
+                train_agg = aggregate_feature_importance_stats(seq_importances_train_by_pct[pct])
+                test_agg = aggregate_feature_importance_stats(seq_importances_test_by_pct[pct])
+
+                agg_plot_path = os.path.join(
+                    SavePlotAdress,
+                    f'Aggregated_FeatureImportances_Sequence_{pct:.2f}.png'
+                )
+
+                plot_aggregated_feature_importances(
+                    train_agg_df=train_agg,
+                    test_agg_df=test_agg,
+                    save_path=agg_plot_path,
+                    title_suffix=f'Sequence Model {pct * 100:.0f}% Frames (Averaged over {n_runs} runs)'
+                )
+
+                train_csv = os.path.join(SavePlotAdress, f'SeqFeatureImportanceSummary_Train_{pct:.2f}.csv')
+                test_csv = os.path.join(SavePlotAdress, f'SeqFeatureImportanceSummary_Test_{pct:.2f}.csv')
+                train_plot = os.path.join(SavePlotAdress, f'SeqFeatureImportanceSummary_Train_{pct:.2f}.png')
+                test_plot = os.path.join(SavePlotAdress, f'SeqFeatureImportanceSummary_Test_{pct:.2f}.png')
+
+                save_feature_importance_summary(
+                    train_agg,
+                    train_csv,
+                    train_plot,
+                    title=f'Sequence Model Train Feature Importance Summary ({pct:.2f})',
+                    top_n=40
+                )
+
+                save_feature_importance_summary(
+                    test_agg,
+                    test_csv,
+                    test_plot,
+                    title=f'Sequence Model Test Feature Importance Summary ({pct:.2f})',
+                    top_n=40
+                )
+
+        # ====================== Aggregated sequence prediction evaluation ======================
+        if RUN_SEQUENCE_AGGREGATED_EVAL and RUN_SEQUENCE_RANK_MODEL:
+            print("\n" + "=" * 70)
+            print("AGGREGATED SEQUENCE PREDICTION EVALUATION")
+            print("=" * 70)
 
             for method in ['mean', 'mode']:
-                y_pred_agg, y_true_agg, run_ids_agg = build_aggregated_dataset(
-                    seq_test_preds_by_pct[pct],
-                    seq_test_true_by_pct[pct],
+                y_test_pred_agg, y_test_true_agg, test_run_ids = build_aggregated_dataset(
+                    seq_test_preds_by_run,
+                    seq_test_true_by_run,
                     method=method
                 )
 
-                if y_pred_agg.size == 0:
+                y_train_pred_agg, y_train_true_agg, train_run_ids = build_aggregated_dataset(
+                    seq_train_preds_by_run,
+                    seq_train_true_by_run,
+                    method=method
+                )
+
+                if y_test_pred_agg.size == 0 or y_train_pred_agg.size == 0:
+                    print(f"No aggregated sequence data available for method={method}.")
                     continue
 
-                cumulative_r2 = np.mean([
-                    r2_score(y_true_agg[:, j], y_pred_agg[:, j])
-                    for j in range(10)
-                ])
+                print(f"\nAggregated sequence evaluation method: {method}")
 
-                cumulative_mae = np.mean([
-                    mean_absolute_error(y_true_agg[:, j], y_pred_agg[:, j])
-                    for j in range(10)
-                ])
-
-                cumulative_sequence_rows.append({
-                    'segment': segment_label,
-                    'method': method,
-                    'n_unique_test_runs': len(run_ids_agg),
-                    'cumulative_r2': cumulative_r2,
-                    'cumulative_mae': cumulative_mae,
-                })
-
-        cumulative_sequence_df = pd.DataFrame(cumulative_sequence_rows)
-        cumulative_sequence_df.to_csv(
-            os.path.join(SavePlotAdress, 'Sequence_CumulativeOutOfSampleResults.csv'),
-            index=False
-        )
-
-        print("\nCumulative sequence results:")
-        print(cumulative_sequence_df.round(4).to_string(index=False))
-
-        # ====================== Aggregated sequence feature importance ======================
-        print("\n" + "=" * 70)
-        print("AGGREGATED SEQUENCE FEATURE IMPORTANCE PLOTS")
-        print("=" * 70)
-
-        for pct in early_grid:
-            train_agg = aggregate_feature_importance_stats(seq_importances_train_by_pct[pct])
-            test_agg = aggregate_feature_importance_stats(seq_importances_test_by_pct[pct])
-
-            agg_plot_path = os.path.join(
-                SavePlotAdress,
-                f'Aggregated_FeatureImportances_Sequence_{pct:.2f}.png'
-            )
-
-            plot_aggregated_feature_importances(
-                train_agg_df=train_agg,
-                test_agg_df=test_agg,
-                save_path=agg_plot_path,
-                title_suffix=f'Sequence Model {pct * 100:.0f}% Frames (Averaged over {n_runs} runs)'
-            )
-
-            train_csv = os.path.join(SavePlotAdress, f'SeqFeatureImportanceSummary_Train_{pct:.2f}.csv')
-            test_csv = os.path.join(SavePlotAdress, f'SeqFeatureImportanceSummary_Test_{pct:.2f}.csv')
-            train_plot = os.path.join(SavePlotAdress, f'SeqFeatureImportanceSummary_Train_{pct:.2f}.png')
-            test_plot = os.path.join(SavePlotAdress, f'SeqFeatureImportanceSummary_Test_{pct:.2f}.png')
-
-            save_feature_importance_summary(
-                train_agg,
-                train_csv,
-                train_plot,
-                title=f'Sequence Model Train Feature Importance Summary ({pct:.2f})',
-                top_n=40
-            )
-
-            save_feature_importance_summary(
-                test_agg,
-                test_csv,
-                test_plot,
-                title=f'Sequence Model Test Feature Importance Summary ({pct:.2f})',
-                top_n=40
-            )
-
-        # ====================== Aggregated sequence prediction evaluation ======================
-        print("\n" + "=" * 70)
-        print("AGGREGATED SEQUENCE PREDICTION EVALUATION")
-        print("=" * 70)
-
-        for method in ['mean', 'mode']:
-            y_test_pred_agg, y_test_true_agg, test_run_ids = build_aggregated_dataset(
-                seq_test_preds_by_run,
-                seq_test_true_by_run,
-                method=method
-            )
-
-            y_train_pred_agg, y_train_true_agg, train_run_ids = build_aggregated_dataset(
-                seq_train_preds_by_run,
-                seq_train_true_by_run,
-                method=method
-            )
-
-            if y_test_pred_agg.size == 0 or y_train_pred_agg.size == 0:
-                print(f"No aggregated sequence data available for method={method}.")
-                continue
-
-            print(f"\nAggregated sequence evaluation method: {method}")
-
-            evaluate_model_on_train_test_data(
-                Name=f'Aggregated_{method}_Sequence',
-                FigPath=SavePlotAdress,
-                model=None,
-                X_train=None,
-                Y_train=y_train_true_agg,
-                run_ids=train_run_ids,
-                X_test=None,
-                Y_test=y_test_true_agg,
-                feature_cols=[],
-                startFrame=0.0,
-                timeframe_fraction=1.0,
-                y_train_pred=y_train_pred_agg,
-                y_test_pred=y_test_pred_agg,
-                aggregate_label=method
-            )
+                evaluate_model_on_train_test_data(
+                    Name=f'Aggregated_{method}_Sequence',
+                    FigPath=SavePlotAdress,
+                    model=None,
+                    X_train=None,
+                    Y_train=y_train_true_agg,
+                    run_ids=train_run_ids,
+                    X_test=None,
+                    Y_test=y_test_true_agg,
+                    feature_cols=[],
+                    startFrame=0.0,
+                    timeframe_fraction=1.0,
+                    y_train_pred=y_train_pred_agg,
+                    y_test_pred=y_test_pred_agg,
+                    aggregate_label=method
+                )
 
         # ====================== Total-separation summary ======================
         if total_sep_summary_all_runs:
@@ -4756,145 +5208,440 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
             segment_label = f"{startCutOffArray[i] * 100:.0f}-{pct * 100:.0f}%"
 
             print(f"\n--- {segment_label} frames ---")
-
-            print(
-                f"Classifier Test Acc : {np.mean(cls_acc_test_by_pct[pct]):.4f} "
-                f"+/- {np.std(cls_acc_test_by_pct[pct]):.4f}"
-            )
-            print(
-                f"Classifier Test F1  : {np.mean(cls_f1_test_by_pct[pct]):.4f} "
-                f"+/- {np.std(cls_f1_test_by_pct[pct]):.4f}"
-            )
-
-            print(
-                f"Sequence Test R2    : {np.mean(seq_r2_test_by_pct[pct]):.4f} "
-                f"+/- {np.std(seq_r2_test_by_pct[pct]):.4f}"
-            )
-            print(
-                f"Sequence Test MAE   : {np.mean(seq_mae_test_by_pct[pct]):.4f} "
-                f"+/- {np.std(seq_mae_test_by_pct[pct]):.4f}"
-            )
-
-            print(
-                f"Regressor Test R2   : {np.mean(reg_r2_test_by_pct[pct]):.4f} "
-                f"+/- {np.std(reg_r2_test_by_pct[pct]):.4f}"
-            )
-            print(
-                f"Regressor Test MAE  : {np.mean(reg_mae_test_by_pct[pct]):.4f} "
-                f"+/- {np.std(reg_mae_test_by_pct[pct]):.4f}"
-            )
+            if RUN_INITIATOR_CLASSIFIER:
+                print(
+                    f"Classifier Test Acc : {np.mean(cls_acc_test_by_pct[pct]):.4f} "
+                    f"+/- {np.std(cls_acc_test_by_pct[pct]):.4f}"
+                )
+                print(
+                    f"Classifier Test F1  : {np.mean(cls_f1_test_by_pct[pct]):.4f} "
+                    f"+/- {np.std(cls_f1_test_by_pct[pct]):.4f}"
+                )
+            if RUN_SEQUENCE_RANK_MODEL:
+                print(
+                    f"Sequence Test R2    : {np.mean(seq_r2_test_by_pct[pct]):.4f} "
+                    f"+/- {np.std(seq_r2_test_by_pct[pct]):.4f}"
+                )
+                print(
+                    f"Sequence Test MAE   : {np.mean(seq_mae_test_by_pct[pct]):.4f} "
+                    f"+/- {np.std(seq_mae_test_by_pct[pct]):.4f}"
+                )
+            if RUN_TOTAL_SEPARATION_REGRESSOR:
+                print(
+                    f"Regressor Test R2   : {np.mean(reg_r2_test_by_pct[pct]):.4f} "
+                    f"+/- {np.std(reg_r2_test_by_pct[pct]):.4f}"
+                )
+                print(
+                    f"Regressor Test MAE  : {np.mean(reg_mae_test_by_pct[pct]):.4f} "
+                    f"+/- {np.std(reg_mae_test_by_pct[pct]):.4f}"
+                )
 
         print(f'\nAll random seeds: {all_random_states}')
 
         # ====================== Plots ======================
-        PerformancePlot_Sequence(
-            seq_r2_train_by_pct,
-            seq_r2_test_by_pct,
-            seq_mae_train_by_pct,
-            seq_mae_test_by_pct,
-            early_grid,
-            n_runs,
-            startCutOffArray,
-            SavePlotAdress,
-            model_type='Sequence'
-        )
-
-        PerformancePlot(
-            reg_r2_train_by_pct,
-            reg_r2_test_by_pct,
-            reg_mae_train_by_pct,
-            reg_mae_test_by_pct,
-            early_grid,
-            n_runs,
-            startCutOffArray,
-            SavePlotAdress,
-            model_type='Regressor'
-        )
-
-        PlotSequenceSummary(
-            seq_r2_train_by_pct,
-            seq_r2_test_by_pct,
-            seq_mae_train_by_pct,
-            seq_mae_test_by_pct,
-            early_grid,
-            n_runs,
-            SavePlotAdress,
-            Name,
-            model_type='Sequence'
-        )
-
-        PlotEarlyFramePredictionSummary(
-            reg_r2_test_by_pct,
-            reg_mae_test_by_pct,
-            early_grid,
-            SavePlotAdress,
-            Name,
-            target_r2=0.7,
-            model_type='Regressor'
-        )
-
-        regressor_all_runs_summary_path = os.path.join(
-            SavePlotAdress,
-            f'{Name}_Regressor_AllRunsSummary.png'
-        )
-
-        plot_all_runs_summary(
-            reg_r2_train_by_pct,
-            reg_r2_test_by_pct,
-            reg_mae_train_by_pct,
-            reg_mae_test_by_pct,
-            early_grid,
-            n_runs,
-            save_path=regressor_all_runs_summary_path,
-            name=Name,
-            model_type='Regressor'
-        )
-
-        if final_sequence_model is not None:
-            agg_model_path = os.path.join(
+        # Regressor plots only
+        if RUN_TOTAL_SEPARATION_REGRESSOR: 
+            PerformancePlot(
+                reg_r2_train_by_pct,
+                reg_r2_test_by_pct,
+                reg_mae_train_by_pct,
+                reg_mae_test_by_pct,
+                early_grid,
+                n_runs,
+                startCutOffArray,
                 SavePlotAdress,
-                f'{Name}_FinalSequenceModel_AggregatedImportance.png'
-            )
+                model_type='Regressor')
+            
+            PlotEarlyFramePredictionSummary(
+                reg_r2_test_by_pct,
+                reg_mae_test_by_pct,
+                early_grid,
+                SavePlotAdress,
+                Name,
+                target_r2=0.7,
+                model_type='Regressor')
+            
+            regressor_all_runs_summary_path = os.path.join(
+            SavePlotAdress, f'{Name}_Regressor_AllRunsSummary.png')
+                    
+            plot_all_runs_summary(
+                reg_r2_train_by_pct,
+                reg_r2_test_by_pct,
+                reg_mae_train_by_pct,
+                reg_mae_test_by_pct,
+                early_grid,
+                n_runs,
+                save_path=regressor_all_runs_summary_path,
+                name=Name,
+                model_type='Regressor')
 
-            plot_aggregated_feature_importance(
+        
+        # Sequence plots only
+        if RUN_SEQUENCE_RANK_MODEL:
+            PerformancePlot_Sequence(
+                seq_r2_train_by_pct,
+                seq_r2_test_by_pct,
+                seq_mae_train_by_pct,
+                seq_mae_test_by_pct,
+                early_grid,
+                n_runs,
+                startCutOffArray,
+                SavePlotAdress,
+                model_type='Sequence')
+
+            PlotSequenceSummary(
+                seq_r2_train_by_pct,
+                seq_r2_test_by_pct,
+                seq_mae_train_by_pct,
+                seq_mae_test_by_pct,
+                early_grid,
+                n_runs,
+                SavePlotAdress,
+                Name,
+                model_type='Sequence')
+
+            if final_sequence_model is not None:
+                plot_aggregated_feature_importance(
                 final_sequence_model,
                 topN=30,
                 save_path=agg_model_path,
                 title_prefix=Name,
-                model_type='Sequence'
-            )   
-if __name__ == "__main__":
-    system=1
-    if system==1:
-        name='all_PO System'
-        fixedDataPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\all_PO'
-        pathNames=['all_PO_1st_feature_hydrogen_bond','all_PO_2nd_feature_opening', 'all_PO_3rd_feature_twist', 'all_PO_4th_feature_roll','all_PO_5th_feature_slide','all_PO_6th_feature_shift' ]
-    elif system==2:        
-        name='Rp_System'
-        fixedDataPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\all_Rp'
-        pathNames=['all_Rp_1st_feature_hydrogen_bond','all_Rp_2nd_feature_opening', 'all_Rp_3rd_feature_twist', 'all_Rp_4th_feature_roll','all_Rp_5th_feature_slide','all_Rp_6th_feature_shift' ]
-    elif system==3:    
-        name='All_Sp_System'
-        fixedDataPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\all_Sp'
-        pathNames=['all_Sp_1st_feature_hydrogen_bond','all_Sp_2nd_feature_opening', 'all_Sp_3rd_feature_twist', 'all_Sp_4th_feature_roll','all_Sp_5th_feature_slide','all_Sp_6th_feature_shift' ]
-    elif system==4:    
-        name='single_Ps_System'
-        fixedDataPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\single_PS'
-        pathNames=['single_PS_1st_feature_hydrogen_bond','single_PS_2nd_feature_opening', 'single_PS_3rd_feature_twist', 'single_PS_4th_feature_roll','single_PS_5th_feature_slide','single_PS_6th_feature_shift' ]
+                model_type='Sequence') 
+                agg_model_path = os.path.join(
+                    SavePlotAdress,
+                    f'{Name}_FinalSequenceModel_AggregatedImportance.png'
+                )
+
+def load_system_data_for_model(AllPath, FeaturesList, NrReplicas=100):
+    RowData, unbindingTime = load_allFeatures_data(AllPath, FeaturesList)
+
+    if len(unbindingTime) != NrReplicas:
+        raise ValueError("Wrong length for unbindingTime!")
+
+    DataWithFeaturesPerBasePair = pivot_to_wide(RowData, FeaturesList)
+
+    for col in DataWithFeaturesPerBasePair.columns:
+        if DataWithFeaturesPerBasePair[col].isnull().any():
+            DataWithFeaturesPerBasePair.drop(columns=col, inplace=True)
+
+    NewData = DataWithFeaturesPerBasePair
+    allRuns = NewData['run_id'].unique()
+
+    return NewData, unbindingTime, allRuns
+def one_vs_all_cross_system_validation(
+    source_system,
+    target_systems,
+    SavePlotAdress,
+    startCutoff=0.10,
+    timeframe_fraction=1.0
+):
+    FeaturesList = ['hbond', 'opening', 'twist', 'roll', 'slide', 'shift']
+
+    source_name, source_paths = get_system_config(source_system)
+
+    source_data, source_sep, source_runs = load_system_data_for_model(
+        source_paths,
+        FeaturesList
+    )
+
+    X_source, y_source, source_runs = prepare_AggregatedSequence_data_for_regressor(
+        source_data,
+        source_sep,
+        source_runs,
+        startCutoff=startCutoff,
+        timeframe_fraction=timeframe_fraction
+    )
+
+    target_datasets = {}
+
+    for target_system in target_systems:
+        target_name, target_paths = get_system_config(target_system)
+
+        target_data, target_sep, target_runs = load_system_data_for_model(
+            target_paths,
+            FeaturesList
+        )
+
+        X_target, y_target, target_runs = prepare_AggregatedSequence_data_for_regressor(
+            target_data,
+            target_sep,
+            target_runs,
+            startCutoff=startCutoff,
+            timeframe_fraction=timeframe_fraction
+        )
+
+        target_datasets[target_system] = {
+            'name': target_name,
+            'X': X_target,
+            'y': y_target,
+            'runs': target_runs
+        }
+
+    common_cols = set(X_source.columns)
+    for info in target_datasets.values():
+        common_cols = common_cols.intersection(set(info['X'].columns))
+
+    common_cols = sorted(common_cols)
+
+    X_source = X_source[common_cols]
+
+    source_model, source_params, source_cv_r2 = train_RFRegressorModel(
+        SavePlotAdress,
+        f'OneVsAll_SourceSystem{source_system}_TimeToDissociation.mkl',
+        X_source,
+        y_source,
+        source_runs
+    )
+
+    all_prediction_rows = []
+    metric_rows = []
+
+    for target_system, info in target_datasets.items():
+        target_name = info['name']
+        X_target = info['X'][common_cols]
+        y_target = info['y']
+        target_runs = info['runs']
+
+        y_pred = source_model.predict(X_target)
+
+        r2 = r2_score(y_target, y_pred)
+        mae = mean_absolute_error(y_target, y_pred)
+        rmse = np.sqrt(mean_squared_error(y_target, y_pred))
+        pearson_r, pearson_p = pearsonr(y_target, y_pred)
+        spearman_rho, spearman_p = spearmanr(y_target, y_pred)
+
+        metric_rows.append({
+            'source_system': source_name,
+            'target_system': target_name,
+            'target_system_id': target_system,
+            'source_cv_r2': source_cv_r2,
+            'external_r2': r2,
+            'external_mae': mae,
+            'external_rmse': rmse,
+            'pearson_r': pearson_r,
+            'pearson_p': pearson_p,
+            'spearman_rho': spearman_rho,
+            'spearman_p': spearman_p,
+            'n_target_replicas': len(y_target),
+            'n_common_features': len(common_cols)
+        })
+
+        for rid, true_val, pred_val in zip(target_runs, y_target, y_pred):
+            all_prediction_rows.append({
+                'source_system': source_name,
+                'target_system': target_name,
+                'target_system_id': target_system,
+                'run_id': rid,
+                'simulated_time_to_dissociation': float(true_val),
+                'predicted_time_to_dissociation': float(pred_val),
+                'prediction_error': float(pred_val - true_val),
+                'absolute_error': float(abs(pred_val - true_val))
+            })
+
+    predictions_df = pd.DataFrame(all_prediction_rows)
+    metrics_df = pd.DataFrame(metric_rows)
+
+    predictions_df.to_csv(
+        os.path.join(SavePlotAdress, f'OneVsAll_Source{source_system}_Predictions.csv'),
+        index=False
+    )
+
+    metrics_df.to_csv(
+        os.path.join(SavePlotAdress, f'OneVsAll_Source{source_system}_Metrics.csv'),
+        index=False
+    )
+
+    plot_one_vs_all_external_validation(
+        predictions_df,
+        metrics_df,
+        SavePlotAdress,
+        source_name
+    )
+
+    return source_model, predictions_df, metrics_df
+
+def get_system_config(system):
+    if system == 1:
+        name = 'all_PO System'
+        fixedDataPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\all_PO'
+        pathNames = [
+            'all_PO_1st_feature_hydrogen_bond',
+            'all_PO_2nd_feature_opening',
+            'all_PO_3rd_feature_twist',
+            'all_PO_4th_feature_roll',
+            'all_PO_5th_feature_slide',
+            'all_PO_6th_feature_shift'
+        ]
+
+    elif system == 2:
+        name = 'Rp_System'
+        fixedDataPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\all_Rp'
+        pathNames = [
+            'all_Rp_1st_feature_hydrogen_bond',
+            'all_Rp_2nd_feature_opening',
+            'all_Rp_3rd_feature_twist',
+            'all_Rp_4th_feature_roll',
+            'all_Rp_5th_feature_slide',
+            'all_Rp_6th_feature_shift'
+        ]
+
+    elif system == 3:
+        name = 'All_Sp_System'
+        fixedDataPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\all_Sp'
+        pathNames = [
+            'all_Sp_1st_feature_hydrogen_bond',
+            'all_Sp_2nd_feature_opening',
+            'all_Sp_3rd_feature_twist',
+            'all_Sp_4th_feature_roll',
+            'all_Sp_5th_feature_slide',
+            'all_Sp_6th_feature_shift'
+        ]
+
+    elif system == 4:
+        name = 'single_Ps_System'
+        fixedDataPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\DNA_RNA_Data\single_PS'
+        pathNames = [
+            'single_PS_1st_feature_hydrogen_bond',
+            'single_PS_2nd_feature_opening',
+            'single_PS_3rd_feature_twist',
+            'single_PS_4th_feature_roll',
+            'single_PS_5th_feature_slide',
+            'single_PS_6th_feature_shift'
+        ]
+
     else:
-        print('Wrong System decided!!!!!!!!!!!!!!')
+        raise ValueError("Wrong system selected.")
+
+    all_paths = [os.path.join(fixedDataPath, p) for p in pathNames]
+    return name, all_paths
+
+def plot_one_vs_all_external_validation(predictions_df, metrics_df, SavePlotAdress, source_name):
+    target_names = metrics_df['target_system'].tolist()
+    n_targets = len(target_names)
+
+    fig, axes = plt.subplots(
+        n_targets,
+        2,
+        figsize=(13, 5 * n_targets),
+        squeeze=False
+    )
+
+    for row_idx, target_name in enumerate(target_names):
+        target_df = predictions_df[predictions_df['target_system'] == target_name].copy()
+        metric_row = metrics_df[metrics_df['target_system'] == target_name].iloc[0]
+
+        x = target_df['simulated_time_to_dissociation'].values
+        y = target_df['predicted_time_to_dissociation'].values
+        residuals = y - x
+
+        ax = axes[row_idx, 0]
+
+        ax.scatter(
+            x,
+            y,
+            c=np.abs(residuals),
+            cmap='viridis',
+            alpha=0.85,
+            edgecolor='black',
+            linewidth=0.4
+        )
+
+        min_val = min(x.min(), y.min())
+        max_val = max(x.max(), y.max())
+
+        ax.plot([min_val, max_val], [min_val, max_val], 'k--', linewidth=2)
+
+        ax.set_xlabel('Simulated time-to-dissociation')
+        ax.set_ylabel('Predicted time-to-dissociation')
+        ax.set_title(f'{source_name} model tested on {target_name}')
+        ax.grid(True, alpha=0.3)
+
+        ax.text(
+            0.05,
+            0.95,
+            f"R2 = {metric_row['external_r2']:.3f}\n"
+            f"Pearson r = {metric_row['pearson_r']:.3f}\n"
+            f"MAE = {metric_row['external_mae']:.1f}\n"
+            f"RMSE = {metric_row['external_rmse']:.1f}",
+            transform=ax.transAxes,
+            va='top',
+            bbox=dict(boxstyle='round', facecolor='white', alpha=0.9)
+        )
+
+        ax2 = axes[row_idx, 1]
+
+        sns.histplot(
+            residuals,
+            bins=20,
+            kde=True,
+            ax=ax2,
+            color='crimson'
+        )
+
+        ax2.axvline(0, color='black', linestyle='--', linewidth=2)
+        ax2.axvline(np.mean(residuals), color='blue', linestyle=':', linewidth=2)
+
+        ax2.set_xlabel('Prediction error: predicted - simulated')
+        ax2.set_ylabel('Number of replicas')
+        ax2.set_title(f'{target_name} error distribution')
+        ax2.grid(True, alpha=0.3)
+
+    fig.suptitle(
+        f'One-vs-all external validation: source model trained on {source_name}',
+        fontsize=16
+    )
+
+    plt.tight_layout(rect=[0, 0, 1, 0.97])
+
+    save_path = os.path.join(
+        SavePlotAdress,
+        f'OneVsAll_{source_name}_ExternalValidation.png'
+    )
+
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Saved one-vs-all external validation plot to {save_path}")
     
-    AllDataPAth=[os.path.join(fixedDataPath, p) for p in pathNames]
+if __name__ == "__main__":
+    savingPlotPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\18Feb2026'
+        
+    RUN_ONE_VS_ALL = True
+    if RUN_ONE_VS_ALL:
+        savingPlotPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\18Feb2026'
+
+        source_system = 4
+        target_systems = [1, 2, 3]
+
+        source_name, _ = get_system_config(source_system)
+
+        folder = os.path.join(
+            savingPlotPath,
+            f'OneVsAll_Source_{source_name}',
+            'CleanFigures'
+        )
+        os.makedirs(folder, exist_ok=True)
+
+        one_vs_all_cross_system_validation(
+            source_system=source_system,
+            target_systems=target_systems,
+            SavePlotAdress=folder,
+            startCutoff=0.10,
+            timeframe_fraction=1.0
+        )
+    else:
+        system=1
+        name, AllDataPAth = get_system_config(system)
+        folder = os.path.join(savingPlotPath, name, 'CleanFigures')
+        os.makedirs(folder, exist_ok=True)
+        print(f'adress: {folder}')
+        main(AllDataPAth, folder, name, folder)
+    
+
     #savingPlotPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\ASO_Data\plots\NewPlots\FilteredDataPlots\NewPlots'
     #savingPlotPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\Plots_for_meeting'
-    savingPlotPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\18Feb2026'
+
     
-    ################## Creating saving Plot folders for each system
-    folder = os.path.join(savingPlotPath, name, 'CleanFigures')
-    if not os.path.exists(folder):
-        os.makedirs(folder)
-    print(f'adress: {folder}')    
-    main(AllDataPAth, folder, name, folder)
 
 
 
