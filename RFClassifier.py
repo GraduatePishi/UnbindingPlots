@@ -660,7 +660,7 @@ def perform_cross_validation_and_tuning_for_RFC(
         'F1_Weighted': 'f1_weighted',
     }
 
-    RandomIter = 5
+    RandomIter = 50
 
     grid_search = RandomizedSearchCV(
         estimator=rfc,
@@ -727,7 +727,7 @@ def perform_cross_validation_and_tuning_for_RFR(
         'MAE': 'neg_mean_absolute_error'
     }
 
-    RandomIter = 50
+    RandomIter = 5
     GridSearch = False
 
     if GridSearch:
@@ -815,7 +815,7 @@ def perform_cross_validation_and_tuning_for_sequence(
             cv=cv,
             scoring=scoring,
             refit='R2',
-            verbose=3,
+            verbose=1,
             n_jobs=1
         )
         print("Starting GridSearchCV for sequence with GroupKFold ...")
@@ -5328,12 +5328,249 @@ def load_system_data_for_model(AllPath, FeaturesList, NrReplicas=100):
     allRuns = NewData['run_id'].unique()
 
     return NewData, unbindingTime, allRuns
+
+def get_base_pair_from_feature(feature_name):
+    for bp in BasePairs_DNA_RNA_Formet:
+        if bp in feature_name:
+            return bp
+    return 'Unknown'
+
+def parse_aggregated_model_feature(feature_name):
+    stats = ['mean', 'std', 'max', 'min']
+
+    root = feature_name
+    stat = None
+
+    for s in stats:
+        suffix = f'_{s}'
+        if feature_name.endswith(suffix):
+            root = feature_name[:-len(suffix)]
+            stat = s
+            break
+
+    base_pair = get_base_pair_from_feature(root)
+
+    if base_pair == 'Unknown':
+        feature_type = root
+        feature_base_pair = root
+    else:
+        feature_type = root.replace(f'_{base_pair}', '')
+        feature_base_pair = f'{feature_type}_{base_pair}'
+
+    return feature_type, base_pair, stat, feature_base_pair
+
+def plot_one_vs_all_target_basepair_importance(
+    importance_summary_df,
+    SavePlotAdress,
+    source_name,
+    pct_to_plot=None,
+    top_n_features=15
+):
+    df = importance_summary_df.copy()
+
+    if pct_to_plot is not None:
+        df = df[np.isclose(df['timeframe_fraction'], pct_to_plot)]
+
+    parsed = df['feature'].apply(parse_aggregated_model_feature)
+    df[['aggregated_feature', 'base_pair', 'statistic', 'feature_base_pair']] = pd.DataFrame(
+        parsed.tolist(),
+        index=df.index
+    )
+
+    df['positive_importance'] = df['importance_mean'].clip(lower=0)
+
+    feature_order = ['hbond', 'opening', 'roll', 'shift', 'slide', 'twist']
+
+    feature_colors = {
+        'hbond':  '#440154',
+        'opening': '#414487',
+        'roll': '#2a788e',
+        'shift': '#22a884',
+        'slide': '#7ad151',
+        'twist': '#fde725'
+    }
+
+    name_col = 'plot_name' if 'plot_name' in df.columns else 'target_system'
+
+    row_df = (
+        df[[name_col, 'target_system_id', 'validation_type', 'segment']]
+        .drop_duplicates()
+        .sort_values(['target_system_id', 'validation_type'])
+    )
+
+    n_rows = len(row_df)
+    fig, axes = plt.subplots(
+        n_rows,
+        2,
+        figsize=(18, 5.2 * n_rows),
+        squeeze=False
+    )
+
+    for row_idx, (_, row) in enumerate(row_df.iterrows()):
+        target_label = row[name_col]
+        target_id = row['target_system_id']
+        validation_type = row['validation_type']
+        segment = row['segment']
+
+        sub = df[
+            (df['target_system_id'] == target_id) &
+            (df['validation_type'] == validation_type) &
+            (df['segment'] == segment)
+        ].copy()
+
+        # Left: aggregate mean/std/max/min into feature_base_pair, e.g. shift_A6U15
+        feature_bp_df = (
+            sub.groupby(
+                ['feature_base_pair', 'aggregated_feature', 'base_pair'],
+                as_index=False
+            )['positive_importance']
+            .sum()
+            .rename(columns={'positive_importance': 'total_importance'})
+        )
+
+        top_df = (
+            feature_bp_df
+            .sort_values('total_importance', ascending=False)
+            .head(top_n_features)
+            .sort_values('total_importance', ascending=True)
+        )
+
+        ax = axes[row_idx, 0]
+
+        left_colors = [
+            feature_colors.get(feature, 'gray')
+            for feature in top_df['aggregated_feature']
+        ]
+
+        ax.barh(
+            top_df['feature_base_pair'],
+            top_df['total_importance'],
+            color=left_colors
+        )
+
+        ax.axvline(0, color='black', linewidth=1)
+        ax.set_xlabel('Total Importance Score (sum of statistical metrics)')
+        ax.set_ylabel('Features')
+        ax.set_title(f'{target_label}: top {top_n_features} base-pair feature importances ({segment})')
+        ax.grid(True, alpha=0.25, axis='x')
+
+        # Right: stacked total importance by base pair, colored by feature type
+        stacked_df = (
+            sub.groupby(
+                ['base_pair', 'aggregated_feature'],
+                as_index=False
+            )['positive_importance']
+            .sum()
+            .rename(columns={'positive_importance': 'total_importance'})
+        )
+
+        pivot_df = (
+            stacked_df
+            .pivot_table(
+                index='base_pair',
+                columns='aggregated_feature',
+                values='total_importance',
+                aggfunc='sum',
+                fill_value=0
+            )
+            .reindex(BasePairs_DNA_RNA_Formet)
+        )
+
+        for feature in feature_order:
+            if feature not in pivot_df.columns:
+                pivot_df[feature] = 0.0
+
+        pivot_df = pivot_df[feature_order]
+
+        ax2 = axes[row_idx, 1]
+
+        bottom = np.zeros(len(pivot_df))
+
+        x = np.arange(len(pivot_df.index))
+
+        for feature in feature_order:
+            values = pivot_df[feature].values
+
+            ax2.bar(
+                x,
+                values,
+                bottom=bottom,
+                color=feature_colors.get(feature, 'gray'),
+                label=feature
+            )
+
+            bottom += values
+
+        ax2.set_xticks(x)
+        ax2.set_xticklabels(pivot_df.index, rotation=45, ha='right')
+        ax2.set_xlabel('Base pair')
+        ax2.set_ylabel('Total permutation importance')
+        ax2.set_title(f'{target_label}: total importance by base pair ({segment})')
+        ax2.grid(True, alpha=0.25, axis='y')
+
+        if row_idx == 0:
+            ax2.legend(
+                title='Aggregated feature',
+                bbox_to_anchor=(1.02, 1),
+                loc='upper left',
+                frameon=True
+            )
+
+    fig.suptitle(
+        f'{source_name} source model: target-specific base-pair importance',
+        fontsize=16
+    )
+
+    plt.tight_layout(rect=[0, 0, 0.93, 0.97])
+
+    save_path = os.path.join(
+        SavePlotAdress,
+        f'{source_name}_OneVsAll_TargetBasePairImportance_Stacked.png'
+    )
+
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Saved target base-pair importance plot to {save_path}")
+    
+def make_dissociation_stratify_bins(y, stratify_bins=5):
+    y = pd.Series(y).astype(float).reset_index(drop=True)
+
+    bins = pd.cut(
+        y,
+        bins=[-np.inf, 50, 100, 150, np.inf],
+        labels=False,
+        include_lowest=True
+    )
+
+    counts = bins.value_counts()
+    if bins.isna().any() or len(counts) < 2 or counts.min() < 2:
+        print("Warning: fixed bins are too sparse. Falling back to quantile bins.")
+        bins = pd.qcut(
+            y,
+            q=stratify_bins,
+            labels=False,
+            duplicates='drop'
+        )
+
+        counts = bins.value_counts()
+        if bins.isna().any() or len(counts) < 2 or counts.min() < 2:
+            print("Warning: stratification not possible. Using random split.")
+            return None
+
+    return bins.astype(int).to_numpy()
+
 def one_vs_all_cross_system_validation(
     source_system,
     target_systems,
     SavePlotAdress,
     startCutoff=0.10,
-    timeframe_fraction=1.0
+    timeframe_fraction=1.0,
+    source_train_size=0.8,
+    random_state=42,
+    n_runs=20,
+    stratify_bins=5,
+    evaluate_source_test=True
 ):
     FeaturesList = ['hbond', 'opening', 'twist', 'roll', 'slide', 'shift']
 
@@ -5383,63 +5620,293 @@ def one_vs_all_cross_system_validation(
 
     common_cols = sorted(common_cols)
 
-    X_source = X_source[common_cols]
+    X_source = X_source[common_cols].reset_index(drop=True)
+    y_source = pd.Series(y_source).reset_index(drop=True)
+    source_runs = np.asarray(source_runs)
 
-    source_model, source_params, source_cv_r2 = train_RFRegressorModel(
-        SavePlotAdress,
-        f'OneVsAll_SourceSystem{source_system}_TimeToDissociation.mkl',
-        X_source,
+    source_bins = make_dissociation_stratify_bins(
         y_source,
-        source_runs
+        stratify_bins=stratify_bins
     )
 
     all_prediction_rows = []
     metric_rows = []
+    split_rows = []
 
-    for target_system, info in target_datasets.items():
-        target_name = info['name']
-        X_target = info['X'][common_cols]
-        y_target = info['y']
-        target_runs = info['runs']
+    segment_label = f"{int(startCutoff * 100)}-{int(timeframe_fraction * 100)}%"
 
-        y_pred = source_model.predict(X_target)
+    importance_rows = []
+    RUN_TARGET_BASEPAIR_IMPORTANCE = True
+    IMPORTANCE_N_REPEATS = 5
 
-        r2 = r2_score(y_target, y_pred)
-        mae = mean_absolute_error(y_target, y_pred)
-        rmse = np.sqrt(mean_squared_error(y_target, y_pred))
-        pearson_r, pearson_p = pearsonr(y_target, y_pred)
-        spearman_rho, spearman_p = spearmanr(y_target, y_pred)
+    for run_idx in range(n_runs):
+        current_rs = random_state + run_idx
 
-        metric_rows.append({
-            'source_system': source_name,
-            'target_system': target_name,
-            'target_system_id': target_system,
-            'source_cv_r2': source_cv_r2,
-            'external_r2': r2,
-            'external_mae': mae,
-            'external_rmse': rmse,
-            'pearson_r': pearson_r,
-            'pearson_p': pearson_p,
-            'spearman_rho': spearman_rho,
-            'spearman_p': spearman_p,
-            'n_target_replicas': len(y_target),
-            'n_common_features': len(common_cols)
+        split_df = pd.DataFrame({
+            'row_idx': np.arange(len(y_source)),
+            'run_id': source_runs,
+            'time_to_dissociation': y_source,
+            'bin': source_bins
         })
 
-        for rid, true_val, pred_val in zip(target_runs, y_target, y_pred):
-            all_prediction_rows.append({
+        train_df, test_df = train_test_split(
+            split_df,
+            train_size=source_train_size,
+            test_size=1 - source_train_size,
+            random_state=current_rs,
+            stratify=split_df['bin'] if source_bins is not None else None
+        )
+
+        train_idx = train_df['row_idx'].to_numpy()
+        test_idx = test_df['row_idx'].to_numpy()
+
+        X_source_train = X_source.iloc[train_idx].reset_index(drop=True)
+        X_source_test = X_source.iloc[test_idx].reset_index(drop=True)
+
+        y_source_train = y_source.iloc[train_idx].reset_index(drop=True)
+        y_source_test = y_source.iloc[test_idx].reset_index(drop=True)
+
+        source_train_runs = train_df['run_id'].to_numpy()
+        source_test_runs = test_df['run_id'].to_numpy()
+
+        print("\n" + "=" * 80)
+        print(
+            f"One-vs-all | source={source_name} | "
+            f"run {run_idx + 1}/{n_runs} | random_state={current_rs}"
+        )
+        print("=" * 80)
+
+        print("\nSource train/test distribution by dissociation-time bin:")
+        print(
+            pd.concat([
+                train_df.assign(set='train'),
+                test_df.assign(set='test')
+            ])
+            .groupby(['set', 'bin'])['time_to_dissociation']
+            .agg(['count', 'min', 'mean', 'max'])
+            .round(2)
+        )
+
+        for set_name, df_part in [('train', train_df), ('test', test_df)]:
+            for _, row in df_part.iterrows():
+                split_rows.append({
+                    'run_idx': run_idx + 1,
+                    'random_state': current_rs,
+                    'set': set_name,
+                    'run_id': row['run_id'],
+                    'bin': row['bin'],
+                    'time_to_dissociation': row['time_to_dissociation']
+                })
+
+        source_model, source_params, source_cv_r2 = train_RFRegressorModel(
+            SavePlotAdress,
+            f'OneVsAll_SourceSystem{source_system}_run{current_rs}.mkl',
+            X_source_train,
+            y_source_train,
+            source_train_runs
+        )
+
+        # Diagnostic only: held-out source test split
+        y_source_test_pred = source_model.predict(X_source_test)
+
+        print("\nSource held-out stratified test:")
+        print(f"R2   = {r2_score(y_source_test, y_source_test_pred):.3f}")
+        print(f"MAE  = {mean_absolute_error(y_source_test, y_source_test_pred):.1f} frames")
+        print(f"RMSE = {np.sqrt(mean_squared_error(y_source_test, y_source_test_pred)):.1f} frames")
+
+        evaluation_sets = []
+
+        if evaluate_source_test:
+            evaluation_sets.append({
+                'target_system_id': source_system,
+                'target_system': source_name,
+                'plot_name': f'{source_name} source test',
+                'validation_type': 'source_test_replicas',
+                'X': X_source_test,
+                'y': y_source_test,
+                'runs': source_test_runs
+            })
+            
+        # Evaluate exactly the systems listed in target_systems
+        for target_system, info in target_datasets.items():
+            target_name = info['name']
+            X_target = info['X'][common_cols].reset_index(drop=True)
+            y_target = pd.Series(info['y']).reset_index(drop=True)
+            target_runs = np.asarray(info['runs'])
+
+            validation_type = (
+                'source_all_replicas'
+                if target_system == source_system
+                else 'external_target'
+            )
+            
+            plot_name = (
+                f'{target_name} all replicas'
+                if target_system == source_system
+                else target_name
+            )
+
+            evaluation_sets.append({
+                'target_system_id': target_system,
+                'target_system': target_name,
+                'plot_name': plot_name,
+                'validation_type': validation_type,
+                'X': X_target,
+                'y': y_target,
+                'runs': target_runs
+            })
+
+            y_pred = source_model.predict(X_target)
+            
+            if RUN_TARGET_BASEPAIR_IMPORTANCE:
+                perm = permutation_importance(
+                    source_model,
+                    X_target,
+                    y_target,
+                    scoring='r2',
+                    n_repeats=IMPORTANCE_N_REPEATS,
+                    random_state=current_rs,
+                    n_jobs=1
+                )
+
+                for feature, imp_mean, imp_std in zip(
+                    X_target.columns,
+                    perm.importances_mean,
+                    perm.importances_std
+                ):
+                    importance_rows.append({
+                        'run_idx': run_idx + 1,
+                        'random_state': current_rs,
+                        'segment': segment_label,
+                        'timeframe_fraction': timeframe_fraction,
+                        'validation_type': validation_type,
+                        'source_system': source_name,
+                        'target_system': target_name,
+                        'target_system_id': target_system,
+                        'feature': feature,
+                        'base_pair': get_base_pair_from_feature(feature),
+                        'importance_mean': imp_mean,
+                        'importance_std': imp_std
+                    })
+
+            r2 = r2_score(y_target, y_pred)
+            mae = mean_absolute_error(y_target, y_pred)
+            rmse = np.sqrt(mean_squared_error(y_target, y_pred))
+            pearson_r, pearson_p = pearsonr(y_target, y_pred)
+            spearman_rho, spearman_p = spearmanr(y_target, y_pred)
+
+            metric_rows.append({
+                'run_idx': run_idx + 1,
+                'random_state': current_rs,
+                'segment': segment_label,
+                'timeframe_fraction': timeframe_fraction,
+                'validation_type': validation_type,
                 'source_system': source_name,
                 'target_system': target_name,
                 'target_system_id': target_system,
-                'run_id': rid,
-                'simulated_time_to_dissociation': float(true_val),
-                'predicted_time_to_dissociation': float(pred_val),
-                'prediction_error': float(pred_val - true_val),
-                'absolute_error': float(abs(pred_val - true_val))
+                'source_cv_r2': source_cv_r2,
+                'r2': r2,
+                'mae': mae,
+                'rmse': rmse,
+                'pearson_r': pearson_r,
+                'pearson_p': pearson_p,
+                'spearman_rho': spearman_rho,
+                'spearman_p': spearman_p,
+                'n_target_replicas': len(y_target),
+                'n_common_features': len(common_cols),
+                **source_params
             })
 
+            for rid, true_val, pred_val in zip(target_runs, y_target, y_pred):
+                all_prediction_rows.append({
+                    'run_idx': run_idx + 1,
+                    'random_state': current_rs,
+                    'segment': segment_label,
+                    'timeframe_fraction': timeframe_fraction,
+                    'validation_type': validation_type,
+                    'source_system': source_name,
+                    'target_system': target_name,
+                    'target_system_id': target_system,
+                    'run_id': rid,
+                    'simulated_time_to_dissociation': float(true_val),
+                    'predicted_time_to_dissociation': float(pred_val),
+                    'prediction_error': float(pred_val - true_val),
+                    'absolute_error': float(abs(pred_val - true_val))
+                })
+
+    
+    importance_df = pd.DataFrame(importance_rows)
+    
+    # Aggregate importance stats by base pair and feature across runs
+    importance_summary_df = importance_df.groupby(
+        [
+            'validation_type',
+            'source_system',
+            'target_system',
+            'target_system_id',
+            'segment',
+            'timeframe_fraction',
+            'feature',
+            'base_pair'
+        ],
+        as_index=False
+    ).agg(
+        importance_mean=('importance_mean', 'mean'),
+        importance_std=('importance_mean', 'std'),
+        n_runs=('run_idx', 'count')
+    )
+
+    importance_df.to_csv(
+        os.path.join(SavePlotAdress, f'OneVsAll_Source{source_system}_TargetPermutationImportances_AllRuns.csv'),
+        index=False
+    )
+
+    importance_summary_df.to_csv(
+        os.path.join(SavePlotAdress, f'OneVsAll_Source{source_system}_TargetPermutationImportances_Summary.csv'),
+        index=False
+    )
+
+    plot_one_vs_all_target_basepair_importance(
+        importance_summary_df,
+        SavePlotAdress,
+        source_name,
+        pct_to_plot=timeframe_fraction,
+        top_n_features=15
+    )
+           
     predictions_df = pd.DataFrame(all_prediction_rows)
     metrics_df = pd.DataFrame(metric_rows)
+
+    split_df = pd.DataFrame(split_rows)
+
+    metrics_summary_df = metrics_df.groupby(
+        ['validation_type', 'source_system', 'target_system', 'target_system_id', 'segment'],
+        as_index=False
+    ).agg(
+        n_runs=('run_idx', 'count'),
+        r2_mean=('r2', 'mean'),
+        r2_std=('r2', 'std'),
+        mae_mean=('mae', 'mean'),
+        mae_std=('mae', 'std'),
+        rmse_mean=('rmse', 'mean'),
+        rmse_std=('rmse', 'std'),
+        pearson_r_mean=('pearson_r', 'mean'),
+        pearson_r_std=('pearson_r', 'std'),
+        spearman_rho_mean=('spearman_rho', 'mean'),
+        spearman_rho_std=('spearman_rho', 'std'),
+        n_target_replicas=('n_target_replicas', 'first'),
+        n_common_features=('n_common_features', 'first')
+    )
+
+    split_df.to_csv(
+    os.path.join(SavePlotAdress, f'OneVsAll_Source{source_system}_StratifiedSplits_AllRuns.csv'),
+    index=False
+    )
+
+    metrics_summary_df.to_csv(
+        os.path.join(SavePlotAdress, f'OneVsAll_Source{source_system}_MetricsSummary.csv'),
+        index=False
+    )
 
     predictions_df.to_csv(
         os.path.join(SavePlotAdress, f'OneVsAll_Source{source_system}_Predictions.csv'),
@@ -5453,12 +5920,13 @@ def one_vs_all_cross_system_validation(
 
     plot_one_vs_all_external_validation(
         predictions_df,
-        metrics_df,
+        metrics_summary_df,
         SavePlotAdress,
         source_name
     )
 
-    return source_model, predictions_df, metrics_df
+    return predictions_df, metrics_df, metrics_summary_df
+    #return source_model, predictions_df, metrics_df
 
 def get_system_config(system):
     if system == 1:
@@ -5556,13 +6024,24 @@ def plot_one_vs_all_external_validation(predictions_df, metrics_df, SavePlotAdre
         ax.set_title(f'{source_name} model tested on {target_name}')
         ax.grid(True, alpha=0.3)
 
+        if 'r2_mean' in metric_row.index:
+            r2_val = metric_row['r2_mean']
+            mae_val = metric_row['mae_mean']
+            rmse_val = metric_row['rmse_mean']
+            pearson_val = metric_row['pearson_r_mean']
+        else:
+            r2_val = metric_row['r2']
+            mae_val = metric_row['mae']
+            rmse_val = metric_row['rmse']
+            pearson_val = metric_row['pearson_r']
+
         ax.text(
             0.05,
             0.95,
-            f"R2 = {metric_row['external_r2']:.3f}\n"
-            f"Pearson r = {metric_row['pearson_r']:.3f}\n"
-            f"MAE = {metric_row['external_mae']:.1f}\n"
-            f"RMSE = {metric_row['external_rmse']:.1f}",
+            f"R2 = {r2_val:.3f}\n"
+            f"Pearson r = {pearson_val:.3f}\n"
+            f"MAE = {mae_val:.1f}\n"
+            f"RMSE = {rmse_val:.1f}",
             transform=ax.transAxes,
             va='top',
             bbox=dict(boxstyle='round', facecolor='white', alpha=0.9)
@@ -5610,8 +6089,8 @@ if __name__ == "__main__":
     if RUN_ONE_VS_ALL:
         savingPlotPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\18Feb2026'
 
-        source_system = 4
-        target_systems = [1, 2, 3]
+        source_system = 1
+        target_systems = [1, 2,3,4]
 
         source_name, _ = get_system_config(source_system)
 
@@ -5627,7 +6106,12 @@ if __name__ == "__main__":
             target_systems=target_systems,
             SavePlotAdress=folder,
             startCutoff=0.10,
-            timeframe_fraction=1.0
+            timeframe_fraction=1.0,
+            source_train_size=0.8,
+            random_state=42,
+            n_runs=20,
+            stratify_bins=5,
+            evaluate_source_test=True
         )
     else:
         system=1
