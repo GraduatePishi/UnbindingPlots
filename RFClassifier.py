@@ -370,8 +370,9 @@ def prepare_AggregatedSequence_data_for_regressor(
     PickedRuns,
     startCutoff=1.0,
     timeframe_fraction: float = 1.0,
+    name: str = 'mySystem'
 ):
-    print(f"\nPreparing regressor data using {timeframe_fraction*100:.0f}% cutoff frames...")
+    print(f"\nPreparing regressor data for {name} using {timeframe_fraction*100:.0f}% cutoff frames...")
     feature_cols = [col for col in feature_df_raw.columns if col not in ['run_id', 'Frame']]
     final_agg_cols = [f'{col}_{stat}' for col in feature_cols for stat in ['mean', 'std', 'max', 'min']]
     aggregated_data_list = []
@@ -441,7 +442,8 @@ def predict_total_separation(
                 total_sep,
                 data['run_id'].unique(),
                 startCutoff=0.10,
-                timeframe_fraction=pct
+                timeframe_fraction=pct,
+                name=name
             )
         except ValueError as e:
             print(f"Skipping pct={pct:.3f} because no valid runs were found: {e}")
@@ -559,7 +561,8 @@ def predict_total_separation_summary(
             total_sep,
             data['run_id'].unique(),
             startCutoff=0.10,
-            timeframe_fraction=pct
+            timeframe_fraction=pct,
+            name=name
         )
     except ValueError as e:
         print(f"Skipping pct={pct:.3f} because no valid runs were found: {e}")
@@ -660,7 +663,7 @@ def perform_cross_validation_and_tuning_for_RFC(
         'F1_Weighted': 'f1_weighted',
     }
 
-    RandomIter = 50
+    RandomIter = 5
 
     grid_search = RandomizedSearchCV(
         estimator=rfc,
@@ -2058,7 +2061,8 @@ def find_earliest_predictive_frame(
         X_Train_full, Y_Train_full, _ = prepare_AggregatedSequence_data_for_regressor(
             NewData, unbindingTime, trainRuns,
             startCutoff=0.10,
-            timeframe_fraction=pct_full
+            timeframe_fraction=pct_full,
+            name=Name
         )
 
         model = fit_regressor_model_fixed(
@@ -2078,7 +2082,8 @@ def find_earliest_predictive_frame(
                 X_Test_early, Y_Test_early, _ = prepare_AggregatedSequence_data_for_regressor(
                     NewData, unbindingTime, testRuns,
                     startCutoff=0.10,
-                    timeframe_fraction=scan_pct
+                    timeframe_fraction=scan_pct,
+                    name=Name
                 )
             except ValueError:
                 print(f"  Skipping scan_pct={scan_pct:.2f} — no valid runs.")
@@ -4084,48 +4089,7 @@ def choose_representative_test_run_by_distribution(
     print(f"  chosen run  : {best['chosen_run']}")
 
     return best                   
-def plot_predicted_vs_simulated_dissociation(pred_df, SavePlotAdress, name):
-    fig, ax = plt.subplots(figsize=(7, 7))
-
-    x = pred_df['simulated_time_to_dissociation']
-    y = pred_df['predicted_time_to_dissociation']
-
-    ax.scatter(x, y, alpha=0.75, color='steelblue', edgecolor='black', linewidth=0.4)
-
-    min_val = min(x.min(), y.min())
-    max_val = max(x.max(), y.max())
-
-    ax.plot([min_val, max_val], [min_val, max_val], 'k--', linewidth=2, label='Perfect prediction')
-
-    pearson_r, pearson_p = pearsonr(x, y)
-    spearman_rho, spearman_p = spearmanr(x, y)
-    r2 = r2_score(x, y)
-    mae = mean_absolute_error(x, y)
-
-    ax.text(
-        0.05, 0.95,
-        f"Pearson r = {pearson_r:.3f}\n"
-        f"Spearman rho = {spearman_rho:.3f}\n"
-        f"R2 = {r2:.3f}\n"
-        f"MAE = {mae:.1f} frames",
-        transform=ax.transAxes,
-        va='top',
-        bbox=dict(boxstyle='round', facecolor='white', alpha=0.85)
-    )
-
-    ax.set_xlabel('Simulated time-to-dissociation (frames)')
-    ax.set_ylabel('ML-predicted time-to-dissociation (frames)')
-    ax.set_title(f'{name}: Predicted vs Simulated Time-to-Dissociation')
-    ax.legend()
-    ax.grid(True, alpha=0.3)
-
-    plt.tight_layout()
-
-    save_path = os.path.join(SavePlotAdress, f'{name}_PredictedVsSimulated_TimeToDissociation.png')
-    fig.savefig(save_path, dpi=300, bbox_inches='tight')
-    plt.close(fig)
-
-    print(f"Saved predicted-vs-simulated plot to {save_path}")
+    
 def plot_all_replicas_basepair_disconnection_heatmap(
     NewData,
     total_sep,
@@ -4196,19 +4160,240 @@ def plot_all_replicas_basepair_disconnection_heatmap(
     plt.close(fig)
 
     print(f"Saved all-replica base-pair heatmap to {save_path}")
+    
+def evaluate_saved_early_window_model_on_systems(
+    saved_model_path,
+    target_systems,
+    SavePlotAdress
+):
+    FeaturesList = ['hbond', 'opening', 'twist', 'roll', 'slide', 'shift']
+
+    bundle = joblib.load(saved_model_path)
+
+    model = bundle['model']
+    source_name = bundle['source_name']
+    startCutoff = bundle['startCutoff']
+    timeframe_fraction = bundle['timeframe_fraction']
+    feature_columns = bundle['feature_columns']
+
+    prediction_rows = []
+    metric_rows = []
+
+    for target_system in target_systems:
+        target_name, target_paths = get_system_config(target_system)
+
+        target_data, target_sep, target_runs = load_system_data_for_model(
+            target_paths,
+            FeaturesList
+        )
+
+        X_target, y_target, target_runs = prepare_AggregatedSequence_data_for_regressor(
+            target_data,
+            target_sep,
+            target_runs,
+            startCutoff=startCutoff,
+            timeframe_fraction=timeframe_fraction,
+            name=f"{target_name}"
+        )
+
+        print(f"feature_columns: {feature_columns}")
+        print(f"X_target.columns: {X_target.columns.tolist()}")
+        print(f"Missing columns: {[col for col in feature_columns if col not in X_target.columns]}")
         
+        missing_cols = [col for col in feature_columns if col not in X_target.columns]
+        if missing_cols:
+            raise ValueError(
+                f"{target_name} is missing {len(missing_cols)} model features. "
+                f"First missing columns: {missing_cols[:10]}"
+            )
+
+        X_target = X_target[feature_columns].reset_index(drop=True)
+        y_target = pd.Series(y_target).reset_index(drop=True)
+
+        y_pred = model.predict(X_target)
+
+        r2 = r2_score(y_target, y_pred)
+        mae = mean_absolute_error(y_target, y_pred)
+        rmse = np.sqrt(mean_squared_error(y_target, y_pred))
+        pearson_r, pearson_p = pearsonr(y_target, y_pred)
+        spearman_rho, spearman_p = spearmanr(y_target, y_pred)
+
+        metric_rows.append({
+            'source_system': source_name,
+            'target_system': target_name,
+            'target_system_id': target_system,
+            'startCutoff': startCutoff,
+            'timeframe_fraction': timeframe_fraction,
+            'r2': r2,
+            'mae': mae,
+            'rmse': rmse,
+            'pearson_r': pearson_r,
+            'pearson_p': pearson_p,
+            'spearman_rho': spearman_rho,
+            'spearman_p': spearman_p,
+            'n_replicas': len(y_target)
+        })
+
+        for rid, true_val, pred_val in zip(target_runs, y_target, y_pred):
+            prediction_rows.append({
+                'source_system': source_name,
+                'target_system': target_name,
+                'target_system_id': target_system,
+                'run_id': rid,
+                'simulated_time_to_dissociation': float(true_val),
+                'predicted_time_to_dissociation': float(pred_val),
+                'prediction_error': float(pred_val - true_val),
+                'absolute_error': float(abs(pred_val - true_val))
+            })
+
+        target_df = pd.DataFrame([
+            row for row in prediction_rows
+            if row['target_system_id'] == target_system
+        ])
+
+    predictions_df = pd.DataFrame(prediction_rows)
+    metrics_df = pd.DataFrame(metric_rows)
+    
+    predictions_df.to_csv(
+        os.path.join(SavePlotAdress, 'SavedEarlyModel_TargetSystemPredictions.csv'),
+        index=False
+    )
+
+    metrics_df.to_csv(
+        os.path.join(SavePlotAdress, 'SavedEarlyModel_TargetSystemMetrics.csv'),
+        index=False
+    )
+
+    plot_saved_early_model_all_targets(
+        predictions_df,
+        metrics_df,
+        SavePlotAdress,
+        source_name
+    )
+    print("\nSaved early-window model target-system performance:")
+    print(metrics_df.round(4).to_string(index=False))
+
+    return predictions_df, metrics_df
+
+def plot_saved_early_model_all_targets(
+    predictions_df,
+    metrics_df,
+    SavePlotAdress,
+    source_name
+):
+    target_rows = metrics_df.sort_values('target_system_id').reset_index(drop=True)
+    n_targets = len(target_rows)
+
+    fig, axes = plt.subplots(
+        n_targets,
+        2,
+        figsize=(13, 4.8 * n_targets),
+        squeeze=False
+    )
+
+    all_true = predictions_df['simulated_time_to_dissociation']
+    all_pred = predictions_df['predicted_time_to_dissociation']
+
+    min_val = min(all_true.min(), all_pred.min())
+    max_val = max(all_true.max(), all_pred.max())
+
+    for row_idx, metric_row in target_rows.iterrows():
+        target_system = metric_row['target_system_id']
+        target_name = metric_row['target_system']
+
+        target_df = predictions_df[
+            predictions_df['target_system_id'] == target_system
+        ].copy()
+
+        x = target_df['simulated_time_to_dissociation'].values
+        y = target_df['predicted_time_to_dissociation'].values
+        residuals = y - x
+
+        ax = axes[row_idx, 0]
+
+        scatter = ax.scatter(
+            x,
+            y,
+            c=np.abs(residuals),
+            cmap='viridis',
+            alpha=0.85,
+            edgecolor='black',
+            linewidth=0.4
+        )
+
+        ax.plot(
+            [min_val, max_val],
+            [min_val, max_val],
+            'k--',
+            linewidth=2
+        )
+
+        ax.set_xlabel('Simulated time-to-dissociation')
+        ax.set_ylabel('Predicted time-to-dissociation')
+        ax.set_title(f'{source_name} saved early model on {target_name}')
+        ax.grid(True, alpha=0.3)
+
+        ax.text(
+            0.05,
+            0.95,
+            f"R2 = {metric_row['r2']:.3f}\n"
+            f"Pearson r = {metric_row['pearson_r']:.3f}\n"
+            f"MAE = {metric_row['mae']:.1f}\n"
+            f"RMSE = {metric_row['rmse']:.1f}",
+            transform=ax.transAxes,
+            va='top',
+            bbox=dict(boxstyle='round', facecolor='white', alpha=0.9)
+        )
+
+        ax2 = axes[row_idx, 1]
+
+        sns.histplot(
+            residuals,
+            bins=20,
+            kde=True,
+            ax=ax2,
+            color='crimson'
+        )
+
+        ax2.axvline(0, color='black', linestyle='--', linewidth=2)
+        ax2.axvline(np.mean(residuals), color='blue', linestyle=':', linewidth=2)
+
+        ax2.set_xlabel('Prediction error: predicted - simulated')
+        ax2.set_ylabel('Number of replicas')
+        ax2.set_title(f'{target_name} error distribution')
+        ax2.grid(True, alpha=0.3)
+
+    fig.colorbar(scatter, ax=axes[:, 0], label='Absolute prediction error')
+
+    fig.suptitle(
+        f'{source_name}: saved early-window model evaluated on target systems',
+        fontsize=15
+    )
+
+    plt.tight_layout(rect=[0, 0, 1, 0.97])
+
+    safe_source = str(source_name).replace(' ', '_').replace('/', '_').replace('\\', '_')
+
+    save_path = os.path.join(
+        SavePlotAdress,
+        f'{safe_source}_SavedEarlyModel_AllTargets_PredictedVsSimulated.png'
+    )
+
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Saved saved-early-model all-target plot to {save_path}")
+            
 def main(AllPath, modelPath, Name, SavePlotAdress):
     NrReplicas = 100
     FeaturesList = ['hbond', 'opening', 'twist', 'roll', 'slide', 'shift']
     # ====================== QUESTION FLAGS ======================
-    ANSWER_Q1_FULL_TRAJECTORY = True   # Q1: full-trajectory time-to-dissociation prediction: runs only 10-100%.
-    ANSWER_Q2_EARLY_WINDOW = False     # Q2: early-window time-to-dissociation prediction: runs only early windows: 10-30%, 10-50%, 10-70%.
+    ANSWER_Q1_FULL_TRAJECTORY = False   # Q1: full-trajectory time-to-dissociation prediction: runs only 10-100%.
+    ANSWER_Q2_EARLY_WINDOW = True     # Q2: early-window time-to-dissociation prediction: runs only early windows: 10-30%, 10-50%, 10-70%.
     ANSWER_Q3_EARLY_SIGNAL_FRAME = False
     # Turn off expensive unrelated analyses
     RUN_INITIATOR_CLASSIFIER = False
     RUN_SEQUENCE_RANK_MODEL = False
-    RUN_EARLY_SIGNAL_FRAME_MODEL = False
-    RUN_DESCRIPTIVE_STATS = False
     RUN_SEQUENCE_FEATURE_IMPORTANCE = False
     RUN_SEQUENCE_AGGREGATED_EVAL = False
 
@@ -4238,7 +4423,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     startCutOffArray = np.ones_like(early_grid) * 0.1
 
     random_state = 42
-    n_runs = 20
+    n_runs = 2
     trainSize = 0.8
     testSize = 1 - trainSize
 
@@ -4511,16 +4696,59 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
         all_random_states = []
         regressor_prediction_rows = []
         # ====================== Main repeated train/test loop ======================
+        Stratified_bins=True
         for run_idx in range(n_runs):
             current_rs = random_state + run_idx
             all_random_states.append(current_rs)
 
-            trainRuns, testRuns = train_test_split(
-                allRuns,
-                train_size=trainSize,
-                test_size=testSize,
-                random_state=current_rs
-            )
+            if Stratified_bins:
+                split_df = pd.DataFrame({
+                    'run_id': allRuns
+                })
+
+                split_df['time_to_dissociation'] = split_df['run_id'].map(unbindingTime)
+
+                split_bins = make_dissociation_stratify_bins(
+                    split_df['time_to_dissociation'],
+                    stratify_bins=5
+                )
+
+                split_df['bin'] = split_bins
+
+                stratify_values = (
+                    split_df['bin']
+                    if split_bins is not None
+                    else None
+                )
+
+                train_df, test_df = train_test_split(
+                    split_df,
+                    train_size=trainSize,
+                    test_size=testSize,
+                    random_state=current_rs,
+                    stratify=stratify_values
+                )
+
+                trainRuns = train_df['run_id'].to_numpy()
+                testRuns = test_df['run_id'].to_numpy()
+
+                print("\nTrain/test distribution by dissociation-time bin:")
+                print(
+                    pd.concat([
+                        train_df.assign(set='train'),
+                        test_df.assign(set='test')
+                    ])
+                    .groupby(['set', 'bin'])['time_to_dissociation']
+                    .agg(['count', 'min', 'mean', 'max'])
+                    .round(2)
+                )
+            else:
+                trainRuns, testRuns = train_test_split(
+                    allRuns,
+                    train_size=trainSize,
+                    test_size=testSize,
+                    random_state=current_rs
+                )
 
             for i, pct in enumerate(early_grid):
                 start_pct = startCutOffArray[i]
@@ -4745,7 +4973,8 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                     unbindingTime,
                     trainRuns,
                     startCutoff=start_pct,
-                    timeframe_fraction=pct
+                    timeframe_fraction=pct,
+                    name=f'Train_{Name}'
                     )
 
                     X_test_reg, y_test_reg, testRuns_reg = prepare_AggregatedSequence_data_for_regressor(
@@ -4753,7 +4982,8 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                         unbindingTime,
                         testRuns,
                         startCutoff=start_pct,
-                        timeframe_fraction=pct
+                        timeframe_fraction=pct,
+                        name=f'Test_{Name}'
                     )
 
                     if X_train_reg.empty or y_train_reg.empty or X_test_reg.empty or y_test_reg.empty:
@@ -4813,16 +5043,23 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                         reg_test_preds_by_pct[pct].setdefault(run_id, []).append(y_pred_test_reg[idx])
                         reg_test_true_by_pct[pct].setdefault(run_id, y_test_reg.iloc[idx])
 
-                    for rid, y_true_val, y_pred_val in zip(testRuns_reg, y_test_reg, y_pred_test_reg):
-                        regressor_prediction_rows.append({
-                            'run_idx': run_idx + 1,
-                            'random_state': current_rs,
-                            'segment': segment_label,
-                            'pct': pct,
-                            'run_id': rid,
-                            'simulated_time_to_dissociation': float(y_true_val),
-                            'predicted_time_to_dissociation': float(y_pred_val),
-                        })
+                    for set_name, runs, y_true_values, y_pred_values in [
+                        ('train', trainRuns_reg, y_train_reg, y_pred_train_reg),
+                        ('test', testRuns_reg, y_test_reg, y_pred_test_reg)
+                    ]:
+                        for rid, y_true_val, y_pred_val in zip(runs, y_true_values, y_pred_values):
+                            regressor_prediction_rows.append({
+                                'run_idx': run_idx + 1,
+                                'random_state': current_rs,
+                                'segment': segment_label,
+                                'pct': pct,
+                                'set': set_name,
+                                'run_id': rid,
+                                'simulated_time_to_dissociation': float(y_true_val),
+                                'predicted_time_to_dissociation': float(y_pred_val),
+                                'prediction_error': float(y_pred_val - y_true_val),
+                                'absolute_error': float(abs(y_pred_val - y_true_val))
+                            })
                         
                     if pct == 1.0:    
                         summary_df, best_info = predict_total_separation_summary(
@@ -4922,7 +5159,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
         #Answering Q1 or/and Q2 with predicted-vs-simulated plots for selected runs/windows
         if ANSWER_Q1_FULL_TRAJECTORY:
             full_df = regressor_predictions_df[regressor_predictions_df['pct'] == 1.0].copy()
-            plot_predicted_vs_simulated_dissociation(
+            plot_train_test_predicted_vs_simulated_dissociation(
                 full_df,
                 SavePlotAdress,
                 f'{Name}_FullTrajectory'
@@ -4940,16 +5177,53 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
 
             selected_pct = selected_row['pct']
             selected_segment = selected_row['segment']
+            
+            selected_pct_key = min(
+                best_regressor_models.keys(),
+                key=lambda k: abs(float(k) - float(selected_pct))
+            )
+
+            selected_model = best_regressor_models[selected_pct_key]['model']
+
+            selected_start = startCutOffArray[
+                np.argmin(np.abs(early_grid - selected_pct_key))
+            ]
+
+            saved_early_model_path = os.path.join(
+                SavePlotAdress,
+                f'{Name}_{selected_segment}_SavedEarlyWindowModel.mkl'
+            )
+
+            joblib.dump(
+                {
+                    'model': selected_model,
+                    'source_name': Name,
+                    'selected_segment': selected_segment,
+                    'startCutoff': float(selected_start),
+                    'timeframe_fraction': float(selected_pct_key),
+                    'feature_columns': list(selected_model.feature_names_in_)
+                },
+                saved_early_model_path
+            )
+
+            print(f"\nSaved selected early-window model to:\n{saved_early_model_path}")
 
             selected_df = regressor_predictions_df[
                 regressor_predictions_df['pct'] == selected_pct
             ].copy()
 
-            plot_predicted_vs_simulated_dissociation(
+            plot_train_test_predicted_vs_simulated_dissociation(
                 selected_df,
                 SavePlotAdress,
                 f'{Name}_{selected_segment}_EarlyWindow'
-            )            
+            )       
+            EVALUATE_SAVED_MODEL_ON_TARGET_SYSTEMS = True
+            if EVALUATE_SAVED_MODEL_ON_TARGET_SYSTEMS:
+                evaluate_saved_early_window_model_on_systems(
+                    saved_model_path=saved_early_model_path,
+                    target_systems=[4],
+                    SavePlotAdress=SavePlotAdress
+                )     
         # ====================== Save classifier summaries ======================
         if RUN_INITIATOR_CLASSIFIER:
             classifier_metrics_df = pd.DataFrame(classifier_metric_rows)
@@ -5301,16 +5575,17 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                 model_type='Sequence')
 
             if final_sequence_model is not None:
+                agg_model_path = os.path.join(
+                    SavePlotAdress,
+                    f'{Name}_FinalSequenceModel_AggregatedImportance.png'
+                )
                 plot_aggregated_feature_importance(
                 final_sequence_model,
                 topN=30,
                 save_path=agg_model_path,
                 title_prefix=Name,
                 model_type='Sequence') 
-                agg_model_path = os.path.join(
-                    SavePlotAdress,
-                    f'{Name}_FinalSequenceModel_AggregatedImportance.png'
-                )
+
 
 def load_system_data_for_model(AllPath, FeaturesList, NrReplicas=100):
     RowData, unbindingTime = load_allFeatures_data(AllPath, FeaturesList)
@@ -5451,7 +5726,7 @@ def plot_one_vs_all_target_basepair_importance(
         ax.axvline(0, color='black', linewidth=1)
         ax.set_xlabel('Total Importance Score (sum of statistical metrics)')
         ax.set_ylabel('Features')
-        ax.set_title(f'{target_label}: top {top_n_features} base-pair feature importances ({segment})')
+        ax.set_title(f'{target_label}: top {top_n_features} base-pair feature importances')
         ax.grid(True, alpha=0.25, axis='x')
 
         # Right: stacked total importance by base pair, colored by feature type
@@ -5505,7 +5780,7 @@ def plot_one_vs_all_target_basepair_importance(
         ax2.set_xticklabels(pivot_df.index, rotation=45, ha='right')
         ax2.set_xlabel('Base pair')
         ax2.set_ylabel('Total permutation importance')
-        ax2.set_title(f'{target_label}: total importance by base pair ({segment})')
+        ax2.set_title(f'{target_label}: total importance by base pair')
         ax2.grid(True, alpha=0.25, axis='y')
 
         if row_idx == 0:
@@ -5517,7 +5792,7 @@ def plot_one_vs_all_target_basepair_importance(
             )
 
     fig.suptitle(
-        f'{source_name} source model: target-specific base-pair importance',
+        f'{source_name} source model using {segment} frames: target-specific base-pair importance',
         fontsize=16
     )
 
@@ -5586,7 +5861,8 @@ def one_vs_all_cross_system_validation(
         source_sep,
         source_runs,
         startCutoff=startCutoff,
-        timeframe_fraction=timeframe_fraction
+        timeframe_fraction=timeframe_fraction,
+        name=f"System{source_system}"
     )
 
     target_datasets = {}
@@ -5604,7 +5880,8 @@ def one_vs_all_cross_system_validation(
             target_sep,
             target_runs,
             startCutoff=startCutoff,
-            timeframe_fraction=timeframe_fraction
+            timeframe_fraction=timeframe_fraction,
+            name=f"System{target_system}"
         )
 
         target_datasets[target_system] = {
@@ -5727,98 +6004,54 @@ def one_vs_all_cross_system_validation(
                 'runs': source_test_runs
             })
             
-        # Evaluate exactly the systems listed in target_systems
-        for target_system, info in target_datasets.items():
-            target_name = info['name']
-            X_target = info['X'][common_cols].reset_index(drop=True)
-            y_target = pd.Series(info['y']).reset_index(drop=True)
-            target_runs = np.asarray(info['runs'])
+    # Evaluate exactly the systems listed in target_systems
+    for target_system, info in target_datasets.items():
+        target_name = info['name']
+        X_target = info['X'][common_cols].reset_index(drop=True)
+        y_target = pd.Series(info['y']).reset_index(drop=True)
+        target_runs = np.asarray(info['runs'])
 
-            validation_type = (
-                'source_all_replicas'
-                if target_system == source_system
-                else 'external_target'
+        validation_type = (
+            'source_all_replicas'
+            if target_system == source_system
+            else 'external_target'
+        )
+        
+        plot_name = (
+            f'{target_name} all replicas'
+            if target_system == source_system
+            else target_name
+        )
+
+        evaluation_sets.append({
+            'target_system_id': target_system,
+            'target_system': target_name,
+            'plot_name': plot_name,
+            'validation_type': validation_type,
+            'X': X_target,
+            'y': y_target,
+            'runs': target_runs
+        })
+
+        y_pred = source_model.predict(X_target)
+        
+        if RUN_TARGET_BASEPAIR_IMPORTANCE:
+            perm = permutation_importance(
+                source_model,
+                X_target,
+                y_target,
+                scoring='r2',
+                n_repeats=IMPORTANCE_N_REPEATS,
+                random_state=current_rs,
+                n_jobs=1
             )
-            
-            plot_name = (
-                f'{target_name} all replicas'
-                if target_system == source_system
-                else target_name
-            )
 
-            evaluation_sets.append({
-                'target_system_id': target_system,
-                'target_system': target_name,
-                'plot_name': plot_name,
-                'validation_type': validation_type,
-                'X': X_target,
-                'y': y_target,
-                'runs': target_runs
-            })
-
-            y_pred = source_model.predict(X_target)
-            
-            if RUN_TARGET_BASEPAIR_IMPORTANCE:
-                perm = permutation_importance(
-                    source_model,
-                    X_target,
-                    y_target,
-                    scoring='r2',
-                    n_repeats=IMPORTANCE_N_REPEATS,
-                    random_state=current_rs,
-                    n_jobs=1
-                )
-
-                for feature, imp_mean, imp_std in zip(
-                    X_target.columns,
-                    perm.importances_mean,
-                    perm.importances_std
-                ):
-                    importance_rows.append({
-                        'run_idx': run_idx + 1,
-                        'random_state': current_rs,
-                        'segment': segment_label,
-                        'timeframe_fraction': timeframe_fraction,
-                        'validation_type': validation_type,
-                        'source_system': source_name,
-                        'target_system': target_name,
-                        'target_system_id': target_system,
-                        'feature': feature,
-                        'base_pair': get_base_pair_from_feature(feature),
-                        'importance_mean': imp_mean,
-                        'importance_std': imp_std
-                    })
-
-            r2 = r2_score(y_target, y_pred)
-            mae = mean_absolute_error(y_target, y_pred)
-            rmse = np.sqrt(mean_squared_error(y_target, y_pred))
-            pearson_r, pearson_p = pearsonr(y_target, y_pred)
-            spearman_rho, spearman_p = spearmanr(y_target, y_pred)
-
-            metric_rows.append({
-                'run_idx': run_idx + 1,
-                'random_state': current_rs,
-                'segment': segment_label,
-                'timeframe_fraction': timeframe_fraction,
-                'validation_type': validation_type,
-                'source_system': source_name,
-                'target_system': target_name,
-                'target_system_id': target_system,
-                'source_cv_r2': source_cv_r2,
-                'r2': r2,
-                'mae': mae,
-                'rmse': rmse,
-                'pearson_r': pearson_r,
-                'pearson_p': pearson_p,
-                'spearman_rho': spearman_rho,
-                'spearman_p': spearman_p,
-                'n_target_replicas': len(y_target),
-                'n_common_features': len(common_cols),
-                **source_params
-            })
-
-            for rid, true_val, pred_val in zip(target_runs, y_target, y_pred):
-                all_prediction_rows.append({
+            for feature, imp_mean, imp_std in zip(
+                X_target.columns,
+                perm.importances_mean,
+                perm.importances_std
+            ):
+                importance_rows.append({
                     'run_idx': run_idx + 1,
                     'random_state': current_rs,
                     'segment': segment_label,
@@ -5827,12 +6060,56 @@ def one_vs_all_cross_system_validation(
                     'source_system': source_name,
                     'target_system': target_name,
                     'target_system_id': target_system,
-                    'run_id': rid,
-                    'simulated_time_to_dissociation': float(true_val),
-                    'predicted_time_to_dissociation': float(pred_val),
-                    'prediction_error': float(pred_val - true_val),
-                    'absolute_error': float(abs(pred_val - true_val))
+                    'feature': feature,
+                    'base_pair': get_base_pair_from_feature(feature),
+                    'importance_mean': imp_mean,
+                    'importance_std': imp_std
                 })
+
+        r2 = r2_score(y_target, y_pred)
+        mae = mean_absolute_error(y_target, y_pred)
+        rmse = np.sqrt(mean_squared_error(y_target, y_pred))
+        pearson_r, pearson_p = pearsonr(y_target, y_pred)
+        spearman_rho, spearman_p = spearmanr(y_target, y_pred)
+
+        metric_rows.append({
+            'run_idx': run_idx + 1,
+            'random_state': current_rs,
+            'segment': segment_label,
+            'timeframe_fraction': timeframe_fraction,
+            'validation_type': validation_type,
+            'source_system': source_name,
+            'target_system': target_name,
+            'target_system_id': target_system,
+            'source_cv_r2': source_cv_r2,
+            'r2': r2,
+            'mae': mae,
+            'rmse': rmse,
+            'pearson_r': pearson_r,
+            'pearson_p': pearson_p,
+            'spearman_rho': spearman_rho,
+            'spearman_p': spearman_p,
+            'n_target_replicas': len(y_target),
+            'n_common_features': len(common_cols),
+            **source_params
+        })
+
+        for rid, true_val, pred_val in zip(target_runs, y_target, y_pred):
+            all_prediction_rows.append({
+                'run_idx': run_idx + 1,
+                'random_state': current_rs,
+                'segment': segment_label,
+                'timeframe_fraction': timeframe_fraction,
+                'validation_type': validation_type,
+                'source_system': source_name,
+                'target_system': target_name,
+                'target_system_id': target_system,
+                'run_id': rid,
+                'simulated_time_to_dissociation': float(true_val),
+                'predicted_time_to_dissociation': float(pred_val),
+                'prediction_error': float(pred_val - true_val),
+                'absolute_error': float(abs(pred_val - true_val))
+            })
 
     
     importance_df = pd.DataFrame(importance_rows)
@@ -5922,12 +6199,80 @@ def one_vs_all_cross_system_validation(
         predictions_df,
         metrics_summary_df,
         SavePlotAdress,
-        source_name
+        source_name,
+        segment_label=segment_label
     )
 
     return predictions_df, metrics_df, metrics_summary_df
     #return source_model, predictions_df, metrics_df
+def plot_train_test_predicted_vs_simulated_dissociation(
+    pred_df,
+    SavePlotAdress,
+    name
+):
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5), sharex=True, sharey=True)
 
+    all_true = pred_df['simulated_time_to_dissociation']
+    all_pred = pred_df['predicted_time_to_dissociation']
+
+    min_val = min(all_true.min(), all_pred.min())
+    max_val = max(all_true.max(), all_pred.max())
+
+    for ax, set_name in zip(axes, ['train', 'test']):
+        sub = pred_df[pred_df['set'] == set_name].copy()
+
+        x = sub['simulated_time_to_dissociation']
+        y = sub['predicted_time_to_dissociation']
+
+        r2 = r2_score(x, y)
+        mae = mean_absolute_error(x, y)
+        rmse = np.sqrt(mean_squared_error(x, y))
+        pearson_r, pearson_p = pearsonr(x, y)
+
+        ax.scatter(
+            x,
+            y,
+            alpha=0.75,
+            edgecolor='black',
+            linewidth=0.4
+        )
+
+        ax.plot([min_val, max_val], [min_val, max_val], 'k--', linewidth=2)
+
+        ax.set_title(f'{set_name.capitalize()} set')
+        ax.set_xlabel('Simulated time-to-dissociation')
+        ax.set_ylabel('Predicted time-to-dissociation')
+        ax.grid(True, alpha=0.3)
+
+        ax.text(
+            0.05,
+            0.95,
+            f"R2 = {r2:.3f}\n"
+            f"Pearson r = {pearson_r:.3f}\n"
+            f"MAE = {mae:.1f}\n"
+            f"RMSE = {rmse:.1f}",
+            transform=ax.transAxes,
+            va='top',
+            bbox=dict(boxstyle='round', facecolor='white', alpha=0.9)
+        )
+
+    fig.suptitle(
+        f'{name}: Early-window prediction of time-to-dissociation',
+        fontsize=15
+    )
+
+    plt.tight_layout(rect=[0, 0, 1, 0.94])
+
+    save_path = os.path.join(
+        SavePlotAdress,
+        f'{name}_TrainTest_PredictedVsSimulated.png'
+    )
+
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    print(f"Saved train/test predicted-vs-simulated plot to {save_path}")
+    
 def get_system_config(system):
     if system == 1:
         name = 'all_PO System'
@@ -5983,7 +6328,7 @@ def get_system_config(system):
     all_paths = [os.path.join(fixedDataPath, p) for p in pathNames]
     return name, all_paths
 
-def plot_one_vs_all_external_validation(predictions_df, metrics_df, SavePlotAdress, source_name):
+def plot_one_vs_all_external_validation(predictions_df, metrics_df, SavePlotAdress, source_name, segment_label=''):
     target_names = metrics_df['target_system'].tolist()
     n_targets = len(target_names)
 
@@ -5992,7 +6337,7 @@ def plot_one_vs_all_external_validation(predictions_df, metrics_df, SavePlotAdre
         2,
         figsize=(13, 5 * n_targets),
         squeeze=False
-    )
+     )
 
     for row_idx, target_name in enumerate(target_names):
         target_df = predictions_df[predictions_df['target_system'] == target_name].copy()
@@ -6066,7 +6411,7 @@ def plot_one_vs_all_external_validation(predictions_df, metrics_df, SavePlotAdre
         ax2.grid(True, alpha=0.3)
 
     fig.suptitle(
-        f'One-vs-all external validation: source model trained on {source_name}',
+        f'One-vs-all validation: source model trained on {source_name} using {segment_label} frames',
         fontsize=16
     )
 
@@ -6085,41 +6430,46 @@ def plot_one_vs_all_external_validation(predictions_df, metrics_df, SavePlotAdre
 if __name__ == "__main__":
     savingPlotPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\18Feb2026'
         
+    # Here is the code for training a model based on the source systems and testing the model on the other target systems    
     RUN_ONE_VS_ALL = True
     if RUN_ONE_VS_ALL:
         savingPlotPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\18Feb2026'
 
-        source_system = 1
-        target_systems = [1, 2,3,4]
+        source_systems = [1,2,3,4]
+        for system in source_systems:
+        
+            target_systems = [1, 2,3,4]
 
-        source_name, _ = get_system_config(source_system)
+            source_name, _ = get_system_config(system)
 
-        folder = os.path.join(
-            savingPlotPath,
-            f'OneVsAll_Source_{source_name}',
-            'CleanFigures'
-        )
-        os.makedirs(folder, exist_ok=True)
+            folder = os.path.join(
+                savingPlotPath,
+                f'OneVsAll_Source_{source_name}',
+                'CleanFigures'
+            )
+            os.makedirs(folder, exist_ok=True)
 
-        one_vs_all_cross_system_validation(
-            source_system=source_system,
-            target_systems=target_systems,
-            SavePlotAdress=folder,
-            startCutoff=0.10,
-            timeframe_fraction=1.0,
-            source_train_size=0.8,
-            random_state=42,
-            n_runs=20,
-            stratify_bins=5,
-            evaluate_source_test=True
-        )
-    else:
-        system=1
-        name, AllDataPAth = get_system_config(system)
-        folder = os.path.join(savingPlotPath, name, 'CleanFigures')
-        os.makedirs(folder, exist_ok=True)
-        print(f'adress: {folder}')
-        main(AllDataPAth, folder, name, folder)
+            one_vs_all_cross_system_validation(
+                source_system=system,
+                target_systems=target_systems,
+                SavePlotAdress=folder,
+                startCutoff=0.10,
+                timeframe_fraction=0.30,
+                source_train_size=0.8,
+                random_state=42,
+                n_runs=20,
+                stratify_bins=5,
+                evaluate_source_test=True
+            )
+    # Here is the code for training a model on each system separately and evaluating it on the held-out replicas of the same system. This is for diagnostic purposes, to see how well the model can fit the data when trained and tested on the same system (but different replicas).
+    else: 
+        All_systems=[1]
+        for system in All_systems: 
+            name, AllDataPAth = get_system_config(system)
+            folder = os.path.join(savingPlotPath, name, 'EarlyWindowWithinSystem','CleanFigures')
+            os.makedirs(folder, exist_ok=True)
+            print(f'adress: {folder}')
+            main(AllDataPAth, folder, name, folder)
     
 
     #savingPlotPath=r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\ASO_Data\plots\NewPlots\FilteredDataPlots\NewPlots'
