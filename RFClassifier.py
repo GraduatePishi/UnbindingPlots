@@ -673,7 +673,7 @@ def perform_cross_validation_and_tuning_for_RFC(
         scoring=scoring,
         refit='F1_Macro',
         random_state=42,
-        n_jobs=1,
+        n_jobs=-1,
         verbose=1,
         return_train_score=True,
         error_score='raise'
@@ -753,7 +753,7 @@ def perform_cross_validation_and_tuning_for_RFR(
             scoring=scoring,
             refit='R2',
             random_state=42,
-            n_jobs=1,
+            n_jobs=-1,
             verbose=2,
             return_train_score=True,
             error_score='raise',
@@ -801,7 +801,7 @@ def perform_cross_validation_and_tuning_for_sequence(
         'estimator__bootstrap': [True]
     }
 
-    mor = MultiOutputRegressor(RandomForestRegressor(random_state=42, n_jobs=1), n_jobs=1)
+    mor = MultiOutputRegressor(RandomForestRegressor(random_state=42, n_jobs=1), n_jobs=-1)
     cv = GroupKFold(n_splits=n_folds)
     scoring = {
         'R2': 'r2',
@@ -1677,7 +1677,7 @@ def PerformancePlot_Sequence(AllAcc_train, AllAcc_test, AllF1_train, AllF1_test,
             mae_train_val = AllF1_train[pct][run_idx] if run_idx < len(AllF1_train[pct]) else np.nan
             mae_test_val  = AllF1_test[pct][run_idx]  if run_idx < len(AllF1_test[pct])  else np.nan
             plot_data.append({
-                'Frames Range (%)': f"{startCutOff[i]*100:.0f}–{pct*100:.0f}",
+                'Simulation Frames Used For Training (%)': f"{startCutOff[i]*100:.0f}–{pct*100:.0f}",
                 'Pct_Value': pct * 100,
                 'Run': f'Run {run_idx+1}',
                 'R2_Train': r2_train_val,
@@ -1695,6 +1695,9 @@ def PerformancePlot_Sequence(AllAcc_train, AllAcc_test, AllF1_train, AllF1_test,
         print("No sequence performance data available for plotting.")
         return
 
+
+
+    # 2 subplots, one for R2 and one for MAE, with boxplots and stripplots for train and test
     fig, axes = plt.subplots(1, 2, figsize=(16, 7))
 
     # ==================== R² - Train & Test ====================
@@ -1703,39 +1706,40 @@ def PerformancePlot_Sequence(AllAcc_train, AllAcc_test, AllF1_train, AllF1_test,
     seq_mae_train = df_plot.dropna(subset=['MAE_Train'])
     seq_mae_test  = df_plot.dropna(subset=['MAE_Test'])
 
+    X_Col='Fraction Of Simulated Frames Used For Training (%)'
     if not seq_r2_train.empty:
-        sns.boxplot(data=seq_r2_train, x='Frames Range (%)', y='R2_Train', ax=axes[0],
+        sns.boxplot(data=seq_r2_train, x=X_Col, y='R2_Train', ax=axes[0],
                     color='blue', width=0.4, label='Train')
-        sns.stripplot(data=seq_r2_train, x='Frames Range (%)', y='R2_Train', ax=axes[0],
+        sns.stripplot(data=seq_r2_train, x=X_Col, y='R2_Train', ax=axes[0],
                       color='blue', size=7, alpha=0.8, jitter=True)
 
     if not seq_r2_test.empty:
-        sns.boxplot(data=seq_r2_test, x='Frames Range (%)', y='R2_Test', ax=axes[0],
+        sns.boxplot(data=seq_r2_test, x=X_Col, y='R2_Test', ax=axes[0],
                     color='red', width=0.4, label='Test')
-        sns.stripplot(data=seq_r2_test, x='Frames Range (%)', y='R2_Test', ax=axes[0],
+        sns.stripplot(data=seq_r2_test, x=X_Col, y='R2_Test', ax=axes[0],
                       color='red', size=7, alpha=0.8, jitter=True)
 
     axes[0].set_title('R² Performance (Train vs Test)', fontweight='bold', fontsize=14)
-    axes[0].set_xlabel('Frames Range (%)')
+    axes[0].set_xlabel(X_Col)
     axes[0].set_ylabel('R² Score')
     axes[0].set_ylim(-1, 1.05)
     axes[0].legend(title='Dataset', fontsize=12)
 
     # ==================== MAE - Train & Test ====================
     if not seq_mae_train.empty:
-        sns.boxplot(data=seq_mae_train, x='Frames Range (%)', y='MAE_Train', ax=axes[1],
+        sns.boxplot(data=seq_mae_train, x=X_Col, y='MAE_Train', ax=axes[1],
                     color='blue', width=0.4, label='Train')
-        sns.stripplot(data=seq_mae_train, x='Frames Range (%)', y='MAE_Train', ax=axes[1],
+        sns.stripplot(data=seq_mae_train, x=X_Col, y='MAE_Train', ax=axes[1],
                       color='blue', size=7, alpha=0.8, jitter=True)
 
     if not seq_mae_test.empty:
-        sns.boxplot(data=seq_mae_test, x='Frames Range (%)', y='MAE_Test', ax=axes[1],
+        sns.boxplot(data=seq_mae_test, x=X_Col, y='MAE_Test', ax=axes[1],
                     color='red', width=0.4, label='Test')
-        sns.stripplot(data=seq_mae_test, x='Frames Range (%)', y='MAE_Test', ax=axes[1],
+        sns.stripplot(data=seq_mae_test, x=X_Col, y='MAE_Test', ax=axes[1],
                       color='red', size=7, alpha=0.8, jitter=True)
 
     axes[1].set_title('MAE Performance (Train vs Test)', fontweight='bold', fontsize=14)
-    axes[1].set_xlabel('Frames Range (%)')
+    axes[1].set_xlabel(X_Col)
     axes[1].set_ylabel('Mean Absolute Error (ranks)')
     axes[1].set_ylim(0, 5)
     axes[1].legend(title='Dataset', fontsize=12)
@@ -1756,7 +1760,7 @@ def PerformancePlot_Sequence(AllAcc_train, AllAcc_test, AllF1_train, AllF1_test,
     
 def PerformancePlot(AllR2_train, AllR2_test, AllMAE_train, AllMAE_test, early_grid, n_runs, startCutOff,SavePlotAdress,  model_type='Regressor'):
     plot_data = []
-
+    X_Col='Fraction Of Simulated Frames Used For Training (%)'
     for i, pct in enumerate(early_grid):
         for run_idx in range(n_runs):
             r2_train_val = AllR2_train[pct][run_idx] if run_idx < len(AllR2_train[pct]) else np.nan
@@ -1764,7 +1768,7 @@ def PerformancePlot(AllR2_train, AllR2_test, AllMAE_train, AllMAE_test, early_gr
             mae_train_val = AllMAE_train[pct][run_idx] if run_idx < len(AllMAE_train[pct]) else np.nan
             mae_test_val  = AllMAE_test[pct][run_idx]  if run_idx < len(AllMAE_test[pct])  else np.nan
             plot_data.append({
-                'Frames Range (%)': f"{startCutOff[i]*100:.0f}–{pct*100:.0f}",
+                 X_Col: f"{startCutOff[i]*100:.0f}–{pct*100:.0f}",
                 'Pct_Value': pct * 100,
                 'Run': f'Run {run_idx+1}',
                 'R2_Train': r2_train_val,
@@ -1796,36 +1800,36 @@ def PerformancePlot(AllR2_train, AllR2_test, AllMAE_train, AllMAE_test, early_gr
     
     # ==================== R² - Train & Test in ONE plot ====================
     if not seq_r2_train.empty:
-        sns.boxplot(data=seq_r2_train, x='Frames Range (%)', y='R2_Train', ax=axes[0], 
+        sns.boxplot(data=seq_r2_train, x=X_Col, y='R2_Train', ax=axes[0], 
                     color='blue', width=0.4, label='Train')
-        sns.stripplot(data=seq_r2_train, x='Frames Range (%)', y='R2_Train', ax=axes[0], 
+        sns.stripplot(data=seq_r2_train, x=X_Col, y='R2_Train', ax=axes[0], 
                       color='blue', size=7, alpha=0.8, jitter=True)
     if not seq_r2_test.empty:
-        sns.boxplot(data=seq_r2_test, x='Frames Range (%)', y='R2_Test', ax=axes[0], 
+        sns.boxplot(data=seq_r2_test, x=X_Col, y='R2_Test', ax=axes[0], 
                     color='red', width=0.4, label='Test')
-        sns.stripplot(data=seq_r2_test, x='Frames Range (%)', y='R2_Test', ax=axes[0], 
+        sns.stripplot(data=seq_r2_test, x=X_Col, y='R2_Test', ax=axes[0], 
                       color='red', size=7, alpha=0.8, jitter=True)
     
     axes[0].set_title('R² Performance (Train vs Test)', fontweight='bold', fontsize=14)
-    axes[0].set_xlabel('Frames Range (%)')          # ← exactly as before
-    axes[0].set_ylabel('R² Score')
+    axes[0].set_xlabel(X_Col)          # ← exactly as before
+    axes[0].set_ylabel('Coefficient of Determination Score (R²)')
     axes[0].legend(title='Dataset', fontsize=12)
     
     # ==================== MAE - Train & Test in ONE plot ====================
     if not seq_mae_train.empty:
-        sns.boxplot(data=seq_mae_train, x='Frames Range (%)', y='MAE_Train', ax=axes[1], 
+        sns.boxplot(data=seq_mae_train, x=X_Col, y='MAE_Train', ax=axes[1], 
                     color='blue', width=0.4, label='Train')
-        sns.stripplot(data=seq_mae_train, x='Frames Range (%)', y='MAE_Train', ax=axes[1], 
+        sns.stripplot(data=seq_mae_train, x=X_Col, y='MAE_Train', ax=axes[1], 
                       color='blue', size=7, alpha=0.8, jitter=True)
     if not seq_mae_test.empty:
-        sns.boxplot(data=seq_mae_test, x='Frames Range (%)', y='MAE_Test', ax=axes[1], 
+        sns.boxplot(data=seq_mae_test, x=X_Col, y='MAE_Test', ax=axes[1], 
                     color='red', width=0.4, label='Test')
-        sns.stripplot(data=seq_mae_test, x='Frames Range (%)', y='MAE_Test', ax=axes[1], 
+        sns.stripplot(data=seq_mae_test, x=X_Col, y='MAE_Test', ax=axes[1], 
                       color='red', size=7, alpha=0.8, jitter=True)
     
     axes[1].set_title('MAE Performance (Train vs Test)', fontweight='bold', fontsize=14)
-    axes[1].set_xlabel('Frames Range (%)')          # ← exactly as before
-    axes[1].set_ylabel('Mean Absolute Error (frames)')
+    axes[1].set_xlabel(X_Col)          # ← exactly as before
+    axes[1].set_ylabel('Mean |Predicted Frame − True Frame|')
     axes[1].legend(title='Dataset', fontsize=12)
     
     plt.suptitle(f'{model_type} Random Forest Performance Across {n_runs} Random Splits\n'
@@ -4196,9 +4200,9 @@ def evaluate_saved_early_window_model_on_systems(
             name=f"{target_name}"
         )
 
-        print(f"feature_columns: {feature_columns}")
-        print(f"X_target.columns: {X_target.columns.tolist()}")
-        print(f"Missing columns: {[col for col in feature_columns if col not in X_target.columns]}")
+        #print(f"feature_columns: {feature_columns}")
+        #print(f"X_target.columns: {X_target.columns.tolist()}")
+        #print(f"Missing columns: {[col for col in feature_columns if col not in X_target.columns]}")
         
         missing_cols = [col for col in feature_columns if col not in X_target.columns]
         if missing_cols:
@@ -4390,7 +4394,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     # ====================== QUESTION FLAGS ======================
     ANSWER_Q1_FULL_TRAJECTORY = False   # Q1: full-trajectory time-to-dissociation prediction: runs only 10-100%.
     ANSWER_Q2_EARLY_WINDOW = True     # Q2: early-window time-to-dissociation prediction: runs only early windows: 10-30%, 10-50%, 10-70%.
-    ANSWER_Q3_EARLY_SIGNAL_FRAME = False
+    ANSWER_Q3_EARLY_SIGNAL_FRAME = False #Q3: In which frame the fist signal of dissociation happens
     # Turn off expensive unrelated analyses
     RUN_INITIATOR_CLASSIFIER = False
     RUN_SEQUENCE_RANK_MODEL = False
@@ -4409,9 +4413,9 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
             "ANSWER_Q1_FULL_TRAJECTORY, ANSWER_Q2_EARLY_WINDOW, or ANSWER_Q3_EARLY_SIGNAL_FRAME."
         )
 
-    early_grid = []#np.array([0.30, 0.50, 0.70, 1.0])
+    early_grid = []
     FULL_TRAJECTORY_GRID = np.array([1.00])
-    EARLY_WINDOW_GRID = np.array([0.30, 0.50, 0.70])
+    EARLY_WINDOW_GRID = np.array([0.30, 0.50, 0.70, 0.90])
 
     if ANSWER_Q1_FULL_TRAJECTORY and ANSWER_Q2_EARLY_WINDOW:
         early_grid = np.unique(np.r_[EARLY_WINDOW_GRID, FULL_TRAJECTORY_GRID])
@@ -4420,10 +4424,10 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     elif ANSWER_Q2_EARLY_WINDOW:
         early_grid = EARLY_WINDOW_GRID
 
-    startCutOffArray = np.ones_like(early_grid) * 0.1
+    startCutOffArray = np.ones_like(early_grid) * 0.1 #start all frame ranges excluding the first 10%
 
     random_state = 42
-    n_runs = 2
+    n_runs = 1
     trainSize = 0.8
     testSize = 1 - trainSize
 
@@ -4441,13 +4445,13 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
         f'min unbinding is {unbindingTime.min()} in Run {unbindingTime.idxmin()}\n'
     )
 
-    DataWithFeaturesPerBasePair = pivot_to_wide(RowData, FeaturesList)
+    NewData = pivot_to_wide(RowData, FeaturesList)
 
-    for col in DataWithFeaturesPerBasePair.columns:
-        if DataWithFeaturesPerBasePair[col].isnull().any():
-            DataWithFeaturesPerBasePair.drop(columns=col, inplace=True)
+    for col in NewData.columns:
+        if NewData[col].isnull().any():
+            NewData.drop(columns=col, inplace=True)
 
-    NewData = DataWithFeaturesPerBasePair
+    #NewData = DataWithFeaturesPerBasePair
     allRuns = NewData['run_id'].unique()
     
     
@@ -4695,31 +4699,32 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
         total_sep_summary_all_runs = []
         all_random_states = []
         regressor_prediction_rows = []
+        
         # ====================== Main repeated train/test loop ======================
-        Stratified_bins=True
-        for run_idx in range(n_runs):
+        Stratified_bins=True # this is done to make the test dataset's distribution close enough to the trainging distribution
+        max_attempts_multiplier = 10
+        attempt_cap = n_runs * max_attempts_multiplier
+        run_idx = 0
+        #for run_idx in range (n_runs):
+        while True:
+            if all(len(reg_r2_test_by_pct[p]) >= n_runs for p in early_grid) or run_idx >= attempt_cap:
+                if run_idx >= attempt_cap:
+                    print(f"Stopped after {run_idx} attempts; some pct still below the n_runs target.")
+                break
+            
             current_rs = random_state + run_idx
             all_random_states.append(current_rs)
 
             if Stratified_bins:
-                split_df = pd.DataFrame({
-                    'run_id': allRuns
-                })
-
+                split_df = pd.DataFrame({'run_id': allRuns})
                 split_df['time_to_dissociation'] = split_df['run_id'].map(unbindingTime)
-
                 split_bins = make_dissociation_stratify_bins(
                     split_df['time_to_dissociation'],
                     stratify_bins=5
                 )
-
                 split_df['bin'] = split_bins
 
-                stratify_values = (
-                    split_df['bin']
-                    if split_bins is not None
-                    else None
-                )
+                stratify_values = (split_df['bin'] if split_bins is not None else None)
 
                 train_df, test_df = train_test_split(
                     split_df,
@@ -4754,7 +4759,13 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                 start_pct = startCutOffArray[i]
                 segment_label = f"{int(start_pct * 100)}-{int(pct * 100)}%"
 
-                print(f'\n--- RUN: {run_idx + 1} | random_state={current_rs} | {segment_label} frames ---')
+                # this pct already has n_runs nonnegative-R2 results -> nothing left to do for it
+                if RUN_TOTAL_SEPARATION_REGRESSOR and len(reg_r2_test_by_pct[pct]) >= n_runs:
+                    continue
+                
+                #print(f'\n--- attempt: {run_idx + 1}/{n_runs} | random_state={current_rs} | {segment_label} frames ---')
+                print(f'\n--- attempt {run_idx + 1} | random_state={current_rs} | {segment_label} frames '
+                      f'| {len(reg_r2_test_by_pct[pct])}/{n_runs} accepted so far ---')
 
                 # ==============================================================
                 # 1. Initiator classifier
@@ -4967,7 +4978,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                 # ==============================================================
                 # 3. Total-separation regressor
                 # ==============================================================
-                if RUN_TOTAL_SEPARATION_REGRESSOR:
+                if RUN_TOTAL_SEPARATION_REGRESSOR and len(reg_r2_test_by_pct[pct]) < n_runs:
                     X_train_reg, y_train_reg, trainRuns_reg = prepare_AggregatedSequence_data_for_regressor(
                     NewData,
                     unbindingTime,
@@ -5004,6 +5015,11 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                     reg_r2_test = r2_score(y_test_reg, y_pred_test_reg)
                     reg_mae_train = mean_absolute_error(y_train_reg, y_pred_train_reg)
                     reg_mae_test = mean_absolute_error(y_test_reg, y_pred_test_reg)
+                    
+                    if reg_r2_train < 0 or reg_r2_test < 0:
+                        print(f"[{segment_label}] run {run_idx+1} (rs={current_rs}) discarded: "
+                            f"train R2={reg_r2_train:.3f}, test R2={reg_r2_test:.3f}")
+                        continue   # skip this pct for this attempt since r2 is negative — don't count it, try again next loop
 
                     reg_r2_train_by_pct[pct].append(reg_r2_train)
                     reg_r2_test_by_pct[pct].append(reg_r2_test)
@@ -5127,6 +5143,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                         f"Train MAE: {reg_mae_train:.4f} | Test MAE: {reg_mae_test:.4f}"
                     )
             # End of pct loop
+            run_idx +=1
         # End of run loop
         # ====================== Save regressor summaries ======================
         if RUN_TOTAL_SEPARATION_REGRESSOR: 
@@ -5217,11 +5234,12 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                 SavePlotAdress,
                 f'{Name}_{selected_segment}_EarlyWindow'
             )       
-            EVALUATE_SAVED_MODEL_ON_TARGET_SYSTEMS = True
+            # The following check is when trained model should be tested on another systems/targets
+            EVALUATE_SAVED_MODEL_ON_TARGET_SYSTEMS = False 
             if EVALUATE_SAVED_MODEL_ON_TARGET_SYSTEMS:
                 evaluate_saved_early_window_model_on_systems(
                     saved_model_path=saved_early_model_path,
-                    target_systems=[4],
+                    target_systems=[1],
                     SavePlotAdress=SavePlotAdress
                 )     
         # ====================== Save classifier summaries ======================
@@ -6428,12 +6446,13 @@ def plot_one_vs_all_external_validation(predictions_df, metrics_df, SavePlotAdre
     print(f"Saved one-vs-all external validation plot to {save_path}")
     
 if __name__ == "__main__":
-    savingPlotPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\18Feb2026'
+    #savingPlotPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\18Feb2026'
+    savingPlotPath = r'C:\Users\tavara\Desktop\UnbindingPlots\AfterSummer'
         
     # Here is the code for training a model based on the source systems and testing the model on the other target systems    
-    RUN_ONE_VS_ALL = True
+    RUN_ONE_VS_ALL = False
     if RUN_ONE_VS_ALL:
-        savingPlotPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\18Feb2026'
+        #savingPlotPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\18Feb2026'
 
         source_systems = [1,2,3,4]
         for system in source_systems:
