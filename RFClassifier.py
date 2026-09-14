@@ -641,8 +641,8 @@ def perform_cross_validation_and_tuning_for_RFC(
     n_folds: int = 5
 ):
     param_grid = {
-        'n_estimators': [200, 400, 600],
-        'max_depth': [None, 6, 10],
+        'n_estimators': [200],
+        'max_depth': [6, 10],
         'max_features': ['sqrt', 'log2'],
         'min_samples_leaf': [1, 2, 4],
         'min_samples_split': [2, 4],
@@ -2790,143 +2790,145 @@ def run_full_descriptive_statistics_analysis(
         ordered_segments=segment_names
     )
 
-    # ====================== Save CSVs ======================
-    long_csv = os.path.join(analysis_folder, f'{Name}_LongSegmentValues.csv')
-    stats_csv = os.path.join(analysis_folder, f'{Name}_SegmentDifferenceStatistics.csv')
-    paired_csv = os.path.join(analysis_folder, f'{Name}_PairedRunSegmentMeans.csv')
-    similarity_csv = os.path.join(analysis_folder, f'{Name}_BasePairSimilarityStatistics.csv')
-    endpoint_csv = os.path.join(analysis_folder, f'{Name}_EndpointTrendStatistics_PerRun.csv')
-    endpoint_summary_csv = os.path.join(analysis_folder, f'{Name}_EndpointTrendStatistics_Summary.csv')
+    OtherPlotsFlag=False
+    if OtherPlotsFlag:
+        # ====================== Save CSVs ======================
+        long_csv = os.path.join(analysis_folder, f'{Name}_LongSegmentValues.csv')
+        stats_csv = os.path.join(analysis_folder, f'{Name}_SegmentDifferenceStatistics.csv')
+        paired_csv = os.path.join(analysis_folder, f'{Name}_PairedRunSegmentMeans.csv')
+        similarity_csv = os.path.join(analysis_folder, f'{Name}_BasePairSimilarityStatistics.csv')
+        endpoint_csv = os.path.join(analysis_folder, f'{Name}_EndpointTrendStatistics_PerRun.csv')
+        endpoint_summary_csv = os.path.join(analysis_folder, f'{Name}_EndpointTrendStatistics_Summary.csv')
 
-    long_df.to_csv(long_csv, index=False)
-    stats_df.to_csv(stats_csv, index=False)
-    paired_wide_df.to_csv(paired_csv, index=False)
-    similarity_df.to_csv(similarity_csv, index=False)
-    endpoint_df.to_csv(endpoint_csv, index=False)
-    endpoint_summary_df.to_csv(endpoint_summary_csv, index=False)
+        long_df.to_csv(long_csv, index=False)
+        stats_df.to_csv(stats_csv, index=False)
+        paired_wide_df.to_csv(paired_csv, index=False)
+        similarity_df.to_csv(similarity_csv, index=False)
+        endpoint_df.to_csv(endpoint_csv, index=False)
+        endpoint_summary_df.to_csv(endpoint_summary_csv, index=False)
 
-    # ====================== Heatmaps ======================
-    plot_stat_heatmap(
-        stats_df,
-        os.path.join(analysis_folder, f'{Name}_MeanDifferenceHeatmap.png'),
-        value_col='mean_difference',
-        title=f'{Name}: Mean Difference ({segment_b} minus {segment_a})',
-        cmap='coolwarm',
-        center=0
-    )
+        # ====================== Heatmaps ======================
+        plot_stat_heatmap(
+            stats_df,
+            os.path.join(analysis_folder, f'{Name}_MeanDifferenceHeatmap.png'),
+            value_col='mean_difference',
+            title=f'{Name}: Mean Difference ({segment_b} minus {segment_a})',
+            cmap='coolwarm',
+            center=0
+        )
 
-    plot_stat_heatmap(
-        stats_df,
-        os.path.join(analysis_folder, f'{Name}_PairedEffectSizeHeatmap.png'),
-        value_col='paired_effect_size',
-        title=f'{Name}: Paired Effect Size ({segment_b} minus {segment_a})',
-        cmap='coolwarm',
-        center=0
-    )
+        plot_stat_heatmap(
+            stats_df,
+            os.path.join(analysis_folder, f'{Name}_PairedEffectSizeHeatmap.png'),
+            value_col='paired_effect_size',
+            title=f'{Name}: Paired Effect Size ({segment_b} minus {segment_a})',
+            cmap='coolwarm',
+            center=0
+        )
 
-    plot_stat_heatmap(
-        stats_df,
-        os.path.join(analysis_folder, f'{Name}_CohensDHeatmap.png'),
-        value_col='cohens_d',
-        title=f'{Name}: Cohen d ({segment_b} minus {segment_a})',
-        cmap='coolwarm',
-        center=0
-    )
+        plot_stat_heatmap(
+            stats_df,
+            os.path.join(analysis_folder, f'{Name}_CohensDHeatmap.png'),
+            value_col='cohens_d',
+            title=f'{Name}: Cohen d ({segment_b} minus {segment_a})',
+            cmap='coolwarm',
+            center=0
+        )
 
-    plot_stat_heatmap(
-        stats_df,
-        os.path.join(analysis_folder, f'{Name}_KSStatisticHeatmap.png'),
-        value_col='ks_statistic',
-        title=f'{Name}: KS Statistic Between Segments',
-        cmap='viridis',
-        center=None
-    )
+        plot_stat_heatmap(
+            stats_df,
+            os.path.join(analysis_folder, f'{Name}_KSStatisticHeatmap.png'),
+            value_col='ks_statistic',
+            title=f'{Name}: KS Statistic Between Segments',
+            cmap='viridis',
+            center=None
+        )
 
-    plot_stat_heatmap(
-        stats_df,
-        os.path.join(analysis_folder, f'{Name}_WassersteinDistanceHeatmap.png'),
-        value_col='wasserstein_distance',
-        title=f'{Name}: Wasserstein Distance Between Segments',
-        cmap='viridis',
-        center=None
-    )
+        plot_stat_heatmap(
+            stats_df,
+            os.path.join(analysis_folder, f'{Name}_WassersteinDistanceHeatmap.png'),
+            value_col='wasserstein_distance',
+            title=f'{Name}: Wasserstein Distance Between Segments',
+            cmap='viridis',
+            center=None
+        )
 
-    # ====================== Pair similarity clustering ======================
-    plot_pair_similarity_clustermap(
-        standardized_pair_matrix,
-        os.path.join(analysis_folder, f'{Name}_BasePairSimilarityClustermap.png'),
-        title=f'{Name}: Base-Pair Similarity by Segment-Change Profile'
-    )
+        # ====================== Pair similarity clustering ======================
+        plot_pair_similarity_clustermap(
+            standardized_pair_matrix,
+            os.path.join(analysis_folder, f'{Name}_BasePairSimilarityClustermap.png'),
+            title=f'{Name}: Base-Pair Similarity by Segment-Change Profile'
+        )
 
-    # ====================== Top distribution changes ======================
-    plot_top_segment_boxplots(
-        long_df,
-        stats_df,
-        os.path.join(analysis_folder, f'{Name}_TopChangingDistributions.png'),
-        ranking_col='abs_paired_effect_size',
-        top_n=12,
-        segment_a=segment_a,
-        segment_b=segment_b
-    )
+        # ====================== Top distribution changes ======================
+        plot_top_segment_boxplots(
+            long_df,
+            stats_df,
+            os.path.join(analysis_folder, f'{Name}_TopChangingDistributions.png'),
+            ranking_col='abs_paired_effect_size',
+            top_n=12,
+            segment_a=segment_a,
+            segment_b=segment_b
+        )
 
-    print("\nTop descriptive statistics signals:")
-    print(
-        stats_df[
-            [
-                'feature',
-                'pair',
-                'mean_segment_a',
-                'mean_segment_b',
-                'mean_difference',
-                'percent_change',
-                'cohens_d',
-                'paired_effect_size',
-                'ks_statistic',
-                'wasserstein_distance',
-                'replicas',
-            ]
-        ].head(20).round(4).to_string(index=False)
-    )
+        print("\nTop descriptive statistics signals:")
+        print(
+            stats_df[
+                [
+                    'feature',
+                    'pair',
+                    'mean_segment_a',
+                    'mean_segment_b',
+                    'mean_difference',
+                    'percent_change',
+                    'cohens_d',
+                    'paired_effect_size',
+                    'ks_statistic',
+                    'wasserstein_distance',
+                    'replicas',
+                ]
+            ].head(20).round(4).to_string(index=False)
+        )
 
-    plot_top_ranked_descriptive_signals(
-        stats_df,
-        os.path.join(analysis_folder, f'{Name}_TopRankedSignals_Barplot.png'),
-        ranking_col='abs_paired_effect_size',
-        value_col='paired_effect_size',
-        top_n=20,
-        title=f'{Name}: Strongest Changes from {segment_a} to {segment_b}'
-    )
+        plot_top_ranked_descriptive_signals(
+            stats_df,
+            os.path.join(analysis_folder, f'{Name}_TopRankedSignals_Barplot.png'),
+            ranking_col='abs_paired_effect_size',
+            value_col='paired_effect_size',
+            top_n=20,
+            title=f'{Name}: Strongest Changes from {segment_a} to {segment_b}'
+        )
 
-    plot_feature_level_summary(
-        stats_df,
-        os.path.join(analysis_folder, f'{Name}_FeatureLevelSignalSummary.png'),
-        value_col='abs_paired_effect_size',
-        title=f'{Name}: Which Features Carry the Strongest Segment Signal?'
-    )
+        plot_feature_level_summary(
+            stats_df,
+            os.path.join(analysis_folder, f'{Name}_FeatureLevelSignalSummary.png'),
+            value_col='abs_paired_effect_size',
+            title=f'{Name}: Which Features Carry the Strongest Segment Signal?'
+        )
 
-    plot_base_pair_level_summary(
-        stats_df,
-        os.path.join(analysis_folder, f'{Name}_BasePairLevelSignalSummary.png'),
-        value_col='abs_paired_effect_size',
-        title=f'{Name}: Which Base Pairs Carry the Strongest Segment Signal?'
-    )
+        plot_base_pair_level_summary(
+            stats_df,
+            os.path.join(analysis_folder, f'{Name}_BasePairLevelSignalSummary.png'),
+            value_col='abs_paired_effect_size',
+            title=f'{Name}: Which Base Pairs Carry the Strongest Segment Signal?'
+        )
 
+        plot_top_feature_pair_trajectories(
+            NewData,
+            unbindingTime,
+            stats_df,
+            os.path.join(analysis_folder, f'{Name}_TopSignalTrajectories.png'),
+            picked_runs=picked_runs,
+            top_n=6,
+            ranking_col='abs_paired_effect_size'
+        )
+    #end of other plots    
     plot_signal_direction_counts(
         stats_df,
         os.path.join(analysis_folder, f'{Name}_SignalDirectionCounts.png'),
         value_col='paired_effect_size',
         threshold=0.2,
-        title=f'{Name}: Direction of Changes from {segment_a} to {segment_b}'
-    )
-
-    plot_top_feature_pair_trajectories(
-        NewData,
-        unbindingTime,
-        stats_df,
-        os.path.join(analysis_folder, f'{Name}_TopSignalTrajectories.png'),
-        picked_runs=picked_runs,
-        top_n=6,
-        ranking_col='abs_paired_effect_size'
+        title=f'{Name}: Direction of Changes from {segment_a} to {segment_b} Simulated Frames'
     )
     
     print(f"\nDescriptive statistics analysis saved in:\n{analysis_folder}")
@@ -2941,6 +2943,7 @@ def run_full_descriptive_statistics_analysis(
         'endpoint_df': endpoint_df,
         'endpoint_summary_df': endpoint_summary_df,
     }
+    
 def plot_top_ranked_descriptive_signals(
     stats_df,
     save_path,
@@ -3141,6 +3144,7 @@ def plot_base_pair_level_summary(
 
     print(f"Base-pair-level summary plot saved to {save_path}")
 
+#This stays for Direction of Changes plot
 def plot_signal_direction_counts(
     stats_df,
     save_path,
@@ -3150,108 +3154,80 @@ def plot_signal_direction_counts(
 ):
     df = stats_df.copy()
 
-    df['direction'] = 'small/no change'
-    df.loc[df[value_col] > threshold, 'direction'] = 'higher in 30-50%'
-    df.loc[df[value_col] < -threshold, 'direction'] = 'lower in 30-50%'
+    df['direction'] = 'no_change'
+    df.loc[df[value_col] > threshold, 'direction'] = 'increase'
+    df.loc[df[value_col] < -threshold, 'direction'] = 'decrease'
 
-    feature_order = sorted(df['feature'].unique())
-
-    direction_order = [
-        'higher in 30-50%',
-        'lower in 30-50%',
-        'small/no change'
-    ]
-
-    direction_colors = {
-        'higher in 30-50%': 'tab:red',
-        'lower in 30-50%': 'tab:blue',
-        'small/no change': 'gray'
-    }
-
-    count_df = (
+    counts = (
         df.groupby(['feature', 'direction'])
         .size()
-        .reset_index(name='count')
+        .unstack(fill_value=0)
+        .reindex(columns=['increase', 'decrease', 'no_change'], fill_value=0)
     )
+    counts['total'] = counts.sum(axis=1)
+    counts['net'] = counts['increase'] - counts['decrease']
+
+    # Most one-directional / most affected features first, rather than A-Z.
+    feature_order = counts.sort_values(['net', 'total'], ascending=False).index.tolist()
 
     pair_label_df = (
-        df[df['direction'] != 'small/no change']
+        df[df['direction'] != 'no_change']
         .groupby(['feature', 'direction'])['pair']
-        .apply(lambda pairs: "\n".join([str(p) for p in pairs]))
+        .apply(lambda pairs: "\n".join(str(p) for p in pairs))
         .reset_index(name='pair_labels')
     )
-
-    count_lookup = {
-        (row['feature'], row['direction']): int(row['count'])
-        for _, row in count_df.iterrows()
-    }
-
     label_lookup = {
         (row['feature'], row['direction']): row['pair_labels']
         for _, row in pair_label_df.iterrows()
     }
 
+    colors = {'increase': 'tab:red', 'decrease': 'tab:blue'}
+
     fig, ax = plt.subplots(figsize=(16, 10))
+    x = np.arange(len(feature_order))
+    bar_width = 0.6
 
-    x_positions = np.arange(len(feature_order))
-    bar_width = 0.22
+    max_extent = 1  # tracked for y-limit padding
+    for i, feature in enumerate(feature_order):
+        inc = int(counts.loc[feature, 'increase'])
+        dec = int(counts.loc[feature, 'decrease'])
+        total = int(counts.loc[feature, 'total'])
 
-    for feature_idx, feature in enumerate(feature_order):
-        nonzero_directions = [
-            direction
-            for direction in direction_order
-            if count_lookup.get((feature, direction), 0) > 0
-        ]
+        if inc > 0:
+            ax.bar(x[i], inc, width=bar_width, color=colors['increase'], alpha=0.85)
+            label = label_lookup.get((feature, 'increase'), '')
+            if label:
+                ax.text(x[i], inc + 0.15, label, ha='center', va='bottom', fontsize=11)
 
-        n_bars = len(nonzero_directions)
+        if dec > 0:
+            ax.bar(x[i], -dec, width=bar_width, color=colors['decrease'], alpha=0.85)
+            label = label_lookup.get((feature, 'decrease'), '')
+            if label:
+                ax.text(x[i], -dec - 0.15, label, ha='center', va='top', fontsize=11)
 
-        if n_bars == 0:
-            continue
+        # ax.text(
+        #     x[i], -dec - 1.0, f'n={total}',
+        #     ha='center', va='top', fontsize=10, color='dimgray'
+        # )
+        max_extent = max(max_extent, inc, dec)
 
-        offsets = (np.arange(n_bars) - (n_bars - 1) / 2) * bar_width
+    ax.axhline(0, color='black', linewidth=0.8)
 
-        for offset, direction in zip(offsets, nonzero_directions):
-            count = count_lookup.get((feature, direction), 0)
-            x = x_positions[feature_idx] + offset
-
-            ax.bar(
-                x,
-                count,
-                width=bar_width * 0.95,
-                color=direction_colors[direction],
-                alpha=0.85,
-                label=direction
-            )
-
-            if direction != 'small/no change':
-                label = label_lookup.get((feature, direction), '')
-
-                if isinstance(label, str) and label.strip():
-                    ax.text(
-                        x,
-                        count + 0.15,
-                        label,
-                        ha='center',
-                        va='bottom',
-                        fontsize=13
-                    )
-
-    # Build clean legend with no duplicates.
     handles = [
-        plt.Rectangle((0, 0), 1, 1, color=direction_colors[d], alpha=0.85)
-        for d in direction_order
+        plt.Rectangle((0, 0), 1, 1, color=colors[d], alpha=0.85)
+        for d in ['increase', 'decrease']
     ]
-    ax.legend(handles, direction_order, title='direction', loc='upper right', fontsize=TitleFontSize, title_fontsize=TitleFontSize)
-
-    max_count = max(count_lookup.values()) if count_lookup else 1
+    ax.legend(
+        handles, ['increase', 'decrease'], title='direction',
+        loc='upper right', fontsize=TitleFontSize, title_fontsize=TitleFontSize
+    )
 
     ax.set_title(title, fontsize=TitleFontSize)
     ax.set_xlabel('Feature', fontsize=TitleFontSize)
     ax.set_ylabel('Number of base pairs', fontsize=TitleFontSize)
-    ax.set_xticks(x_positions)
+    ax.set_xticks(x)
     ax.set_xticklabels(feature_order, rotation=30, ha='right', fontsize=TitleFontSize)
-    ax.set_ylim(0, 11.5)
-    ax.set_yticks(np.arange(0, 11, 1))
+    ax.set_ylim(-(max_extent + 2.5), max_extent + 2.5)
     ax.grid(True, axis='y', alpha=0.3)
 
     plt.tight_layout()
@@ -3259,6 +3235,7 @@ def plot_signal_direction_counts(
     plt.close(fig)
 
     print(f"Signal direction count plot saved to {save_path}")
+
 
 def plot_top_feature_pair_trajectories(
     NewData,
@@ -4408,10 +4385,11 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     )
 
     if not (RUN_TOTAL_SEPARATION_REGRESSOR or earlySeparation):
-        raise ValueError(
-            "At least one analysis flag must be True: "
-            "ANSWER_Q1_FULL_TRAJECTORY, ANSWER_Q2_EARLY_WINDOW, or ANSWER_Q3_EARLY_SIGNAL_FRAME."
-        )
+        print("!!!!!!!!!!!!!!!!!! NO Training!!!!!!!!!!!!!!!!!!!")
+        # raise ValueError(
+        #     "At least one analysis flag must be True: "
+        #     "ANSWER_Q1_FULL_TRAJECTORY, ANSWER_Q2_EARLY_WINDOW, or ANSWER_Q3_EARLY_SIGNAL_FRAME."
+        # )
 
     early_grid = []
     FULL_TRAJECTORY_GRID = np.array([1.00])
@@ -4427,7 +4405,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     startCutOffArray = np.ones_like(early_grid) * 0.1 #start all frame ranges excluding the first 10%
 
     random_state = 42
-    n_runs = 1
+    n_runs = 10
     trainSize = 0.8
     testSize = 1 - trainSize
 
@@ -4454,69 +4432,109 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     #NewData = DataWithFeaturesPerBasePair
     allRuns = NewData['run_id'].unique()
     
-    
-    #   Early prediction model training and stability analysis, plot of all or one replicas
-    earlySeparation=False
-    if earlySeparation:
-        print("\n" + "=" * 50)
-        print(f"Early prediction model training and stability analysis for early_grid: {early_grid}")
-        print("=" * 50)
-        
-        X_early, y_early, early_runs, early_df = prepare_AggregatedEarlySignal_data_for_regressor(
+    No_Statistics_analysis=False
+    if No_Statistics_analysis==True:
+        print("I am here!!!!!!!!!!!!!!!!!!!!!")
+        #   Early prediction model training and stability analysis, plot of all or one replicas
+        earlySeparation=False
+        if earlySeparation:
+            print("\n" + "=" * 50)
+            print(f"Early prediction model training and stability analysis for early_grid: {early_grid}")
+            print("=" * 50)
+            
+            X_early, y_early, early_runs, early_df = prepare_AggregatedEarlySignal_data_for_regressor(
+                NewData,
+                unbindingTime,
+                allRuns,
+                startCutoff=0.0,
+                timeframe_fraction=1.0
+            )
+
+            _, early_params, early_cv = train_RFRegressorModel(
+                SavePlotAdress,
+                'TUNE_EarlySignalFrameModel.mkl',
+                X_early,
+                y_early,
+                early_runs
+            )
+
+            final_early_model, best_split_model, early_metrics, early_label_df = train_stable_early_signal_model(
+                data=NewData,
+                total_sep=unbindingTime,
+                params=early_params,
+                SaveFilePath=SavePlotAdress,
+                name=Name,
+                n_runs=20,
+                startCutoff=0.0
+            )
+            # 2. Now predict one run for illustration, this is the latest total separation frame or run with longest frames
+
+            early_summary_df = build_early_signal_summary(
             NewData,
             unbindingTime,
-            allRuns,
-            startCutoff=0.0,
-            timeframe_fraction=1.0
-        )
-
-        _, early_params, early_cv = train_RFRegressorModel(
-            SavePlotAdress,
-            'TUNE_EarlySignalFrameModel.mkl',
-            X_early,
-            y_early,
-            early_runs
-        )
-
-        final_early_model, best_split_model, early_metrics, early_label_df = train_stable_early_signal_model(
-            data=NewData,
-            total_sep=unbindingTime,
-            params=early_params,
-            SaveFilePath=SavePlotAdress,
-            name=Name,
-            n_runs=20,
-            startCutoff=0.0
-        )
-        # 2. Now predict one run for illustration, this is the latest total separation frame or run with longest frames
-
-        early_summary_df = build_early_signal_summary(
-        NewData,
-        unbindingTime,
-        model=final_early_model
-        )
-
-        early_summary_df.to_csv(
-            os.path.join(SavePlotAdress, f'{Name}_AllReplicas_EarlySignalSummary.csv'),
-            index=False
-        )
-
-        plot_all_replicas_early_signal_summary(
-            early_summary_df,
-            SavePlotAdress,
-            Name
-        )
-        
-        plot_all_replica_illustrations = True
-
-        if plot_all_replica_illustrations:
-            illustration_folder = os.path.join(
-                SavePlotAdress,
-                'EarlySeparationIllustrations_AllReplicas'
+            model=final_early_model
             )
-            os.makedirs(illustration_folder, exist_ok=True)
 
-            for run_id in sorted(allRuns):
-                print(f"Plotting early-separation illustration for run {run_id}")
+            early_summary_df.to_csv(
+                os.path.join(SavePlotAdress, f'{Name}_AllReplicas_EarlySignalSummary.csv'),
+                index=False
+            )
+
+            plot_all_replicas_early_signal_summary(
+                early_summary_df,
+                SavePlotAdress,
+                Name
+            )
+            
+            plot_all_replica_illustrations = True
+
+            if plot_all_replica_illustrations:
+                illustration_folder = os.path.join(
+                    SavePlotAdress,
+                    'EarlySeparationIllustrations_AllReplicas'
+                )
+                os.makedirs(illustration_folder, exist_ok=True)
+
+                for run_id in sorted(allRuns):
+                    print(f"Plotting early-separation illustration for run {run_id}")
+
+                    X_one, y_one, _, label_df = prepare_AggregatedEarlySignal_data_for_regressor(
+                        NewData,
+                        unbindingTime,
+                        [run_id],
+                        startCutoff=0.0,
+                        timeframe_fraction=1.0
+                    )
+
+                    predicted_early_frame = final_early_model.predict(X_one)[0]
+
+                    plot_early_separation_illustration(
+                        NewData=NewData,
+                        run_id=run_id,
+                        total_sep=unbindingTime,
+                        predicted_early_frame=predicted_early_frame,
+                        SavePlotAdress=illustration_folder,
+                        name=Name
+                    )
+
+                    plt.close('all')
+            else:
+                plot_all_replicas_basepair_disconnection_heatmap(
+                NewData=NewData,
+                total_sep=unbindingTime,
+                SavePlotAdress=SavePlotAdress,
+                name=Name,
+                n_bins=100
+                )
+                
+                split_info = choose_representative_test_run_by_distribution(
+                    early_summary_df,
+                    n_splits=50,
+                    train_size=0.8,
+                    base_random_state=42
+                )
+                #run_id = unbindingTime.idxmax()
+                run_id = split_info['chosen_run']
 
                 X_one, y_one, _, label_df = prepare_AggregatedEarlySignal_data_for_regressor(
                     NewData,
@@ -4528,56 +4546,18 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
 
                 predicted_early_frame = final_early_model.predict(X_one)[0]
 
+                # 3. Plot
                 plot_early_separation_illustration(
                     NewData=NewData,
                     run_id=run_id,
                     total_sep=unbindingTime,
                     predicted_early_frame=predicted_early_frame,
-                    SavePlotAdress=illustration_folder,
+                    SavePlotAdress=SavePlotAdress,
                     name=Name
                 )
 
-                plt.close('all')
-        else:
-            plot_all_replicas_basepair_disconnection_heatmap(
-            NewData=NewData,
-            total_sep=unbindingTime,
-            SavePlotAdress=SavePlotAdress,
-            name=Name,
-            n_bins=100
-            )
-               
-            split_info = choose_representative_test_run_by_distribution(
-                early_summary_df,
-                n_splits=50,
-                train_size=0.8,
-                base_random_state=42
-            )
-            #run_id = unbindingTime.idxmax()
-            run_id = split_info['chosen_run']
-
-            X_one, y_one, _, label_df = prepare_AggregatedEarlySignal_data_for_regressor(
-                NewData,
-                unbindingTime,
-                [run_id],
-                startCutoff=0.0,
-                timeframe_fraction=1.0
-            )
-
-            predicted_early_frame = final_early_model.predict(X_one)[0]
-
-            # 3. Plot
-            plot_early_separation_illustration(
-                NewData=NewData,
-                run_id=run_id,
-                total_sep=unbindingTime,
-                predicted_early_frame=predicted_early_frame,
-                SavePlotAdress=SavePlotAdress,
-                name=Name
-            )
-
 #XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
-    statistical_analysis=False
+    statistical_analysis=True
     if statistical_analysis:
         print("\n" + "=" * 80)
         print("DESCRIPTIVE STATISTICS ANALYSIS ONLY")
@@ -4611,6 +4591,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
             title=f'{Name}: Base-Pair Signal Decomposition Between 10-30% and 30-50%'
         )
         
+        OtherPlots=False
         # ====================== Short printed summary ======================
         print("\n" + "=" * 80)
         print("DESCRIPTIVE ANALYSIS COMPLETE")
