@@ -641,8 +641,8 @@ def perform_cross_validation_and_tuning_for_RFC(
     n_folds: int = 5
 ):
     param_grid = {
-        'n_estimators': [200],
-        'max_depth': [6, 10],
+        'n_estimators': [200, 400, 600],
+        'max_depth': [None, 6, 10],
         'max_features': ['sqrt', 'log2'],
         'min_samples_leaf': [1, 2, 4],
         'min_samples_split': [2, 4],
@@ -663,7 +663,7 @@ def perform_cross_validation_and_tuning_for_RFC(
         'F1_Weighted': 'f1_weighted',
     }
 
-    RandomIter = 5
+    RandomIter = 25
 
     grid_search = RandomizedSearchCV(
         estimator=rfc,
@@ -715,10 +715,10 @@ def perform_cross_validation_and_tuning_for_RFR(
     ModelName,
     n_folds: int = 5):
     param_grid = {
-        'n_estimators': [300, 600, 1000, 1500],
-        'max_depth': [None, 3, 5, 8, 12, 20],
-        'max_features': ['sqrt', 'log2', 0.3, 0.5, 0.8],
-        'min_samples_leaf': [1, 2, 3, 5, 8],
+        'n_estimators': [300, 600, 1000],
+        'max_depth': [ 4, 8],
+        'max_features': ['sqrt', 'log2', 0.3, 0.5],
+        'min_samples_leaf': [ 3, 4, 5],
         'min_samples_split': [2, 4, 8, 12],
         'bootstrap': [True],
     }
@@ -730,7 +730,7 @@ def perform_cross_validation_and_tuning_for_RFR(
         'MAE': 'neg_mean_absolute_error'
     }
 
-    RandomIter = 5
+    RandomIter = 25
     GridSearch = False
 
     if GridSearch:
@@ -1706,7 +1706,7 @@ def PerformancePlot_Sequence(AllAcc_train, AllAcc_test, AllF1_train, AllF1_test,
     seq_mae_train = df_plot.dropna(subset=['MAE_Train'])
     seq_mae_test  = df_plot.dropna(subset=['MAE_Test'])
 
-    X_Col='Fraction Of Simulated Frames Used For Training (%)'
+    X_Col='Fraction of Simulated Time Used for Training (%)'
     if not seq_r2_train.empty:
         sns.boxplot(data=seq_r2_train, x=X_Col, y='R2_Train', ax=axes[0],
                     color='blue', width=0.4, label='Train')
@@ -1721,10 +1721,9 @@ def PerformancePlot_Sequence(AllAcc_train, AllAcc_test, AllF1_train, AllF1_test,
 
     axes[0].set_title('R² Performance (Train vs Test)', fontweight='bold', fontsize=14)
     axes[0].set_xlabel(X_Col)
-    axes[0].set_ylabel('R² Score')
-    axes[0].set_ylim(-1, 1.05)
+    axes[0].set_ylabel('Coefficient of Determination Score (R²)')
     axes[0].legend(title='Dataset', fontsize=12)
-
+    
     # ==================== MAE - Train & Test ====================
     if not seq_mae_train.empty:
         sns.boxplot(data=seq_mae_train, x=X_Col, y='MAE_Train', ax=axes[1],
@@ -1740,8 +1739,7 @@ def PerformancePlot_Sequence(AllAcc_train, AllAcc_test, AllF1_train, AllF1_test,
 
     axes[1].set_title('MAE Performance (Train vs Test)', fontweight='bold', fontsize=14)
     axes[1].set_xlabel(X_Col)
-    axes[1].set_ylabel('Mean Absolute Error (ranks)')
-    axes[1].set_ylim(0, 5)
+    axes[1].set_ylabel('Mean |Predicted Time − True Time|')
     axes[1].legend(title='Dataset', fontsize=12)
 
     plt.suptitle(f'{model_type} Random Forest Sequence Prediction Performance Across {n_runs} Random Splits\n'
@@ -1760,7 +1758,7 @@ def PerformancePlot_Sequence(AllAcc_train, AllAcc_test, AllF1_train, AllF1_test,
     
 def PerformancePlot(AllR2_train, AllR2_test, AllMAE_train, AllMAE_test, early_grid, n_runs, startCutOff,SavePlotAdress,  model_type='Regressor'):
     plot_data = []
-    X_Col='Fraction Of Simulated Frames Used For Training (%)'
+    X_Col='Fraction of Simulated Time Used for Training (%)'
     for i, pct in enumerate(early_grid):
         for run_idx in range(n_runs):
             r2_train_val = AllR2_train[pct][run_idx] if run_idx < len(AllR2_train[pct]) else np.nan
@@ -1811,7 +1809,7 @@ def PerformancePlot(AllR2_train, AllR2_test, AllMAE_train, AllMAE_test, early_gr
                       color='red', size=7, alpha=0.8, jitter=True)
     
     axes[0].set_title('R² Performance (Train vs Test)', fontweight='bold', fontsize=14)
-    axes[0].set_xlabel(X_Col)          # ← exactly as before
+    axes[0].set_xlabel(X_Col)          
     axes[0].set_ylabel('Coefficient of Determination Score (R²)')
     axes[0].legend(title='Dataset', fontsize=12)
     
@@ -1828,8 +1826,8 @@ def PerformancePlot(AllR2_train, AllR2_test, AllMAE_train, AllMAE_test, early_gr
                       color='red', size=7, alpha=0.8, jitter=True)
     
     axes[1].set_title('MAE Performance (Train vs Test)', fontweight='bold', fontsize=14)
-    axes[1].set_xlabel(X_Col)          # ← exactly as before
-    axes[1].set_ylabel('Mean |Predicted Frame − True Frame|')
+    axes[1].set_xlabel(X_Col)          
+    axes[1].set_ylabel('Mean |Predicted Time − True Time|')
     axes[1].legend(title='Dataset', fontsize=12)
     
     plt.suptitle(f'{model_type} Random Forest Performance Across {n_runs} Random Splits\n'
@@ -2928,7 +2926,7 @@ def run_full_descriptive_statistics_analysis(
         os.path.join(analysis_folder, f'{Name}_SignalDirectionCounts.png'),
         value_col='paired_effect_size',
         threshold=0.2,
-        title=f'{Name}: Direction of Changes from {segment_a} to {segment_b} Simulated Frames'
+        title=f'{Name}: Direction of Changes from {segment_a} to {segment_b} Simulated Time'
     )
     
     print(f"\nDescriptive statistics analysis saved in:\n{analysis_folder}")
@@ -3619,7 +3617,8 @@ def train_stable_early_signal_model(
     n_runs=20,
     train_size=0.8,
     base_random_state=42,
-    startCutoff=0.0
+    startCutoff=0.0,
+    endCutOff=1.0
 ):
     all_runs = np.array(sorted(data['run_id'].unique()))
     metric_rows = []
@@ -3641,7 +3640,7 @@ def train_stable_early_signal_model(
             total_sep,
             train_runs,
             startCutoff=startCutoff,
-            timeframe_fraction=1.0
+            timeframe_fraction= endCutOff
         )
 
         X_test, y_test, test_run_ids, test_df = prepare_AggregatedEarlySignal_data_for_regressor(
@@ -3649,7 +3648,7 @@ def train_stable_early_signal_model(
             total_sep,
             test_runs,
             startCutoff=startCutoff,
-            timeframe_fraction=1.0
+            timeframe_fraction=endCutOff
         )
 
         model = fit_regressor_model_fixed(
@@ -3691,7 +3690,7 @@ def train_stable_early_signal_model(
         total_sep,
         all_runs,
         startCutoff=startCutoff,
-        timeframe_fraction=1.0
+        timeframe_fraction=endCutOff
     )
 
     final_model = fit_regressor_model_fixed(
@@ -3886,7 +3885,7 @@ def plot_early_separation_illustration(
     else:
         plt.show()
         
-def build_early_signal_summary(NewData, total_sep, model=None):
+def build_early_signal_summary(NewData, total_sep, start, end, model=None):
     rows = []
 
     for run_id in sorted(NewData['run_id'].unique()):
@@ -3908,8 +3907,8 @@ def build_early_signal_summary(NewData, total_sep, model=None):
                 NewData,
                 total_sep,
                 [run_id],
-                startCutoff=0.0,
-                timeframe_fraction=1.0
+                startCutoff=start,
+                timeframe_fraction=end
             )
             predicted_early_frame = model.predict(X_one)[0]
 
@@ -3930,33 +3929,22 @@ def build_early_signal_summary(NewData, total_sep, model=None):
         })
 
     return pd.DataFrame(rows)
-def plot_all_replicas_early_signal_summary(summary_df, SavePlotAdress, name):
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+def plot_all_replicas_early_signal_summary(summary_df, SavePlotAdress, name, n_bins):
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.5))
 
     sns.histplot(
         summary_df['true_relative_early'],
-        bins=20,
+        bins=n_bins,
         kde=True,
-        ax=axes[0, 0],
+        ax=axes[0],
         color='steelblue'
     )
-    axes[0, 0].set_xlabel('True early signal / total separation')
-    axes[0, 0].set_ylabel('Number of replicas')
-    axes[0, 0].set_title('When early signal appears')
-
-    sns.histplot(
-        summary_df['warning_window_fraction'],
-        bins=20,
-        kde=True,
-        ax=axes[0, 1],
-        color='darkorange'
-    )
-    axes[0, 1].set_xlabel('Warning window fraction')
-    axes[0, 1].set_ylabel('Number of replicas')
-    axes[0, 1].set_title('How much warning time exists')
+    axes[0].set_xlabel('Percentage of Simulated Time (True early time of unbinding / total time of unbinding)')
+    axes[0].set_ylabel('Number of Replicas')
+    axes[0].set_title('Relative Timing of the Earliest Persistent Base-Pair Separation')
 
     if summary_df['predicted_early_frame'].notna().any():
-        axes[1, 0].scatter(
+        axes[1].scatter(
             summary_df['true_early_frame'],
             summary_df['predicted_early_frame'],
             alpha=0.75,
@@ -3972,25 +3960,29 @@ def plot_all_replicas_early_signal_summary(summary_df, SavePlotAdress, name):
             summary_df['predicted_early_frame'].max()
         )
 
-        axes[1, 0].plot([min_val, max_val], [min_val, max_val], 'k--')
-        axes[1, 0].set_xlabel('True early signal frame')
-        axes[1, 0].set_ylabel('Predicted early signal frame')
-        axes[1, 0].set_title('Prediction accuracy across replicas')
+        axes[1].set_xlim(min_val, max_val)
+        axes[1].set_ylim(min_val, max_val)
+        axes[1].set_aspect('equal', adjustable='box')
+
+        #axes[1].plot([min_val, max_val], [min_val, max_val])
+        axes[1].set_xlabel('True Early-Signal Time')
+        axes[1].set_ylabel('Predicted Early-Signal Time')
+        axes[1].set_title('Stratification of Residuals: Prediction vs Truth Time')
 
         sns.histplot(
             summary_df['prediction_error_frames'],
-            bins=20,
+            bins=n_bins,
             kde=True,
-            ax=axes[1, 1],
+            ax=axes[2],
             color='crimson'
         )
-        axes[1, 1].axvline(0, color='black', linestyle='--')
-        axes[1, 1].set_xlabel('Prediction error, frames')
-        axes[1, 1].set_ylabel('Number of replicas')
-        axes[1, 1].set_title('Prediction error distribution')
+        axes[2].axvline(0, color='black', linestyle='--')
+        axes[2].set_xlabel('Prediction Error (Simulated Time)')
+        axes[2].set_ylabel('Number of Replicas')
+        axes[2].set_title('Prediction Error Distribution')
     else:
-        axes[1, 0].axis('off')
-        axes[1, 1].axis('off')
+        axes[1].axis('off')
+        axes[2].axis('off')
 
     fig.suptitle(f'{name}: Early Separation Signal Across All Replicas', fontsize=16)
     plt.tight_layout()
@@ -4000,6 +3992,7 @@ def plot_all_replicas_early_signal_summary(summary_df, SavePlotAdress, name):
     plt.close(fig)
 
     print(f"Saved all-replica early signal summary to {save_path}")
+    
 def choose_representative_test_run_by_distribution(
     summary_df,
     n_splits=50,
@@ -4370,7 +4363,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     FeaturesList = ['hbond', 'opening', 'twist', 'roll', 'slide', 'shift']
     # ====================== QUESTION FLAGS ======================
     ANSWER_Q1_FULL_TRAJECTORY = False   # Q1: full-trajectory time-to-dissociation prediction: runs only 10-100%.
-    ANSWER_Q2_EARLY_WINDOW = True     # Q2: early-window time-to-dissociation prediction: runs only early windows: 10-30%, 10-50%, 10-70%.
+    ANSWER_Q2_EARLY_WINDOW = False     # Q2: early-window time-to-dissociation prediction: runs only early windows: 10-30%, 10-50%, 10-70%.
     ANSWER_Q3_EARLY_SIGNAL_FRAME = False #Q3: In which frame the fist signal of dissociation happens
     # Turn off expensive unrelated analyses
     RUN_INITIATOR_CLASSIFIER = False
@@ -4432,22 +4425,25 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     #NewData = DataWithFeaturesPerBasePair
     allRuns = NewData['run_id'].unique()
     
-    No_Statistics_analysis=False
+    No_Statistics_analysis=True
     if No_Statistics_analysis==True:
         print("I am here!!!!!!!!!!!!!!!!!!!!!")
         #   Early prediction model training and stability analysis, plot of all or one replicas
-        earlySeparation=False
+        earlySeparation=True
         if earlySeparation:
             print("\n" + "=" * 50)
-            print(f"Early prediction model training and stability analysis for early_grid: {early_grid}")
+            EarlyGrid=0.3
+            print(f"Early prediction model training and stability analysis for early_grid: {EarlyGrid}")
             print("=" * 50)
             
+            EarlyCutOff=0.1
+            EndCutOff=0.3
             X_early, y_early, early_runs, early_df = prepare_AggregatedEarlySignal_data_for_regressor(
                 NewData,
                 unbindingTime,
                 allRuns,
-                startCutoff=0.0,
-                timeframe_fraction=1.0
+                startCutoff=EarlyCutOff,
+                timeframe_fraction=EndCutOff
             )
 
             _, early_params, early_cv = train_RFRegressorModel(
@@ -4465,14 +4461,17 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                 SaveFilePath=SavePlotAdress,
                 name=Name,
                 n_runs=20,
-                startCutoff=0.0
+                startCutoff=EarlyCutOff, 
+                endCutOff=EndCutOff
             )
             # 2. Now predict one run for illustration, this is the latest total separation frame or run with longest frames
 
             early_summary_df = build_early_signal_summary(
             NewData,
             unbindingTime,
-            model=final_early_model
+            EarlyCutOff,
+            EndCutOff,
+            model=best_split_model
             )
 
             early_summary_df.to_csv(
@@ -4480,13 +4479,15 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                 index=False
             )
 
+            n_bins=30
             plot_all_replicas_early_signal_summary(
                 early_summary_df,
                 SavePlotAdress,
-                Name
+                Name,
+                n_bins
             )
             
-            plot_all_replica_illustrations = True
+            plot_all_replica_illustrations = False
 
             if plot_all_replica_illustrations:
                 illustration_folder = os.path.join(
@@ -4502,8 +4503,8 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                         NewData,
                         unbindingTime,
                         [run_id],
-                        startCutoff=0.0,
-                        timeframe_fraction=1.0
+                        startCutoff=EarlyCutOff,
+                        timeframe_fraction=EndCutOff
                     )
 
                     predicted_early_frame = final_early_model.predict(X_one)[0]
@@ -4524,7 +4525,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                 total_sep=unbindingTime,
                 SavePlotAdress=SavePlotAdress,
                 name=Name,
-                n_bins=100
+                n_bins=n_bins
                 )
                 
                 split_info = choose_representative_test_run_by_distribution(
@@ -4540,8 +4541,8 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                     NewData,
                     unbindingTime,
                     [run_id],
-                    startCutoff=0.0,
-                    timeframe_fraction=1.0
+                    startCutoff=EarlyCutOff,
+                    timeframe_fraction=EndCutOff
                 )
 
                 predicted_early_frame = final_early_model.predict(X_one)[0]
@@ -4557,7 +4558,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                 )
 
 #XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
-    statistical_analysis=True
+    statistical_analysis=False
     if statistical_analysis:
         print("\n" + "=" * 80)
         print("DESCRIPTIVE STATISTICS ANALYSIS ONLY")
@@ -4591,7 +4592,6 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
             title=f'{Name}: Base-Pair Signal Decomposition Between 10-30% and 30-50%'
         )
         
-        OtherPlots=False
         # ====================== Short printed summary ======================
         print("\n" + "=" * 80)
         print("DESCRIPTIVE ANALYSIS COMPLETE")
