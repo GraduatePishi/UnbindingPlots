@@ -1,0 +1,19 @@
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+*.cdv
+
+
+# Generated PDF
+*.pdf
+
+# Folder
+build/
+_pycache_/
+classifierPlots/
+
+# Specific file
+secret-config.txt
