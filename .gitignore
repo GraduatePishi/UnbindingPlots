@@ -1,19 +1,14 @@
-# LaTeX build files
-*.aux
-*.log
-*.out
-*.toc
-*.synctex.gz
-*.cdv
+# Dependencies
+node_modules/
 
+# Environment variables
+.env
 
-# Generated PDF
-*.pdf
-
-# Folder
+# Build output
+dist/
 build/
-_pycache_/
-classifierPlots/
 
-# Specific file
-secret-config.txt
+# Editor and OS files
+.vscode/
+.DS_Store
+Thumbs.db
