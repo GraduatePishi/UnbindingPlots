@@ -30,7 +30,8 @@ from functools import reduce
 import os
 import joblib
 from datetime import datetime
-
+from matplotlib.patches import ConnectionPatch, FancyBboxPatch
+from matplotlib.gridspec import GridSpec
 
 DNA=["G", "C", "T" ,"A" ,"T", "A", "A", "T" ,"G", "G"]
 RNA=["C", "G", "A" ,"U" ,"A", "U", "U", "A" ,"C", "C"] 
@@ -4363,13 +4364,14 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     FeaturesList = ['hbond', 'opening', 'twist', 'roll', 'slide', 'shift']
     # ====================== QUESTION FLAGS ======================
     ANSWER_Q1_FULL_TRAJECTORY = False   # Q1: full-trajectory time-to-dissociation prediction: runs only 10-100%.
-    ANSWER_Q2_EARLY_WINDOW = False     # Q2: early-window time-to-dissociation prediction: runs only early windows: 10-30%, 10-50%, 10-70%.
+    ANSWER_Q2_EARLY_WINDOW = True     # Q2: early-window time-to-dissociation prediction: runs only early windows: 10-30%, 10-50%, 10-70%.
     ANSWER_Q3_EARLY_SIGNAL_FRAME = False #Q3: In which frame the fist signal of dissociation happens
     # Turn off expensive unrelated analyses
     RUN_INITIATOR_CLASSIFIER = False
     RUN_SEQUENCE_RANK_MODEL = False
     RUN_SEQUENCE_FEATURE_IMPORTANCE = False
     RUN_SEQUENCE_AGGREGATED_EVAL = False
+    No_Statistics_analysis=False
 
     earlySeparation = ANSWER_Q3_EARLY_SIGNAL_FRAME
 
@@ -4386,7 +4388,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
 
     early_grid = []
     FULL_TRAJECTORY_GRID = np.array([1.00])
-    EARLY_WINDOW_GRID = np.array([0.30, 0.50, 0.70, 0.90])
+    EARLY_WINDOW_GRID = np.array([0.30, 0.50])
 
     if ANSWER_Q1_FULL_TRAJECTORY and ANSWER_Q2_EARLY_WINDOW:
         early_grid = np.unique(np.r_[EARLY_WINDOW_GRID, FULL_TRAJECTORY_GRID])
@@ -4398,7 +4400,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     startCutOffArray = np.ones_like(early_grid) * 0.1 #start all frame ranges excluding the first 10%
 
     random_state = 42
-    n_runs = 10
+    n_runs = 1
     trainSize = 0.8
     testSize = 1 - trainSize
 
@@ -4425,7 +4427,7 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
     #NewData = DataWithFeaturesPerBasePair
     allRuns = NewData['run_id'].unique()
     
-    No_Statistics_analysis=True
+
     if No_Statistics_analysis==True:
         print("I am here!!!!!!!!!!!!!!!!!!!!!")
         #   Early prediction model training and stability analysis, plot of all or one replicas
@@ -5214,7 +5216,23 @@ def main(AllPath, modelPath, Name, SavePlotAdress):
                 selected_df,
                 SavePlotAdress,
                 f'{Name}_{selected_segment}_EarlyWindow'
-            )       
+            )      
+            
+            example_run_id =18# unbindingTime.idxmax()   # or choose_representative_test_run_by_distribution(...)['chosen_run']
+
+            X_example, _, _ = prepare_AggregatedSequence_data_for_regressor(
+                NewData, unbindingTime, [example_run_id],
+                startCutoff=selected_start, timeframe_fraction=selected_pct_key, name='Example'
+            )
+            predicted_frame = selected_model.predict(X_example)[0]
+
+            plot_ml_prediction_schematic(
+                NewData, example_run_id, unbindingTime,
+                predicted_separation_frame=predicted_frame,
+                early_start=selected_start, early_end=selected_pct_key,
+                SavePlotAdress=SavePlotAdress, name=Name
+            )
+             
             # The following check is when trained model should be tested on another systems/targets
             EVALUATE_SAVED_MODEL_ON_TARGET_SYSTEMS = False 
             if EVALUATE_SAVED_MODEL_ON_TARGET_SYSTEMS:
@@ -6425,7 +6443,57 @@ def plot_one_vs_all_external_validation(predictions_df, metrics_df, SavePlotAdre
     plt.close(fig)
 
     print(f"Saved one-vs-all external validation plot to {save_path}")
-    
+# Answering the question in the Pär/Alex Doc as follows:    
+ #Top: Full simulation run up to endpoint (e.g. time of disassociation)
+#Bottom: Partial simulation run (same run) up to 25% of time points.  Arrows indicating input to ML model and from ML model to predicted time of disassociation 
+def plot_ml_prediction_schematic(NewData, run_id, unbindingTime, predicted_separation_frame,
+                                   early_start, early_end, SavePlotAdress, name='Run'):
+
+    """
+    Illustrates the ML workflow for one example run:
+      Top:    full trajectory up to total separation (dissociation).
+      Bottom: same run, truncated to the early window [early_start, early_end]
+              actually fed into the model; everything after that is greyed out.
+      Arrows: early window -> ML Model -> predicted (or true) dissociation frame
+              on the top panel.
+    """
+    run_df = NewData[NewData['run_id'] == run_id].sort_values('Frame')
+    hbond_cols = sort_hbond_cols_by_chain([c for c in run_df.columns if c.startswith('hbond_')])
+    total_hbonds = run_df[hbond_cols].sum(axis=1).values
+    frames = run_df['Frame'].values
+
+    true_end_frame = unbindingTime.loc[run_id]
+    early_start_frame = early_start * true_end_frame
+    early_end_frame = early_end * true_end_frame
+    pred_y = np.interp(predicted_separation_frame, frames, total_hbonds)
+    true_y = np.interp(true_end_frame, frames, total_hbonds)
+
+    fig = plt.figure(figsize=(11, 7))
+    gs = GridSpec(2, 1, height_ratios=[3, 1], hspace=0.15)
+    ax_traj = fig.add_subplot(gs[0, 0])
+    ax_model = fig.add_subplot(gs[1, 0])
+    ax_model.axis('off')
+    ax_model.set_xlim(0, 1)
+    ax_model.set_ylim(0, 1)
+
+    # --- trajectory panel (the only data panel now) ---
+    ax_traj.plot(frames, total_hbonds, color='steelblue', linewidth=1.5)
+    ax_traj.axvspan(early_start_frame, early_end_frame, color='gold', alpha=0.4,
+                     label=f'Simulated Time Fed to Model ({int(early_start*100)}-{int(early_end*100)}% of frames)')
+    ax_traj.axvline(true_end_frame, color='black', linestyle='--', linewidth=1.2)
+    ax_traj.scatter([true_end_frame], [true_y], color='black', marker='o', s=60, zorder=5,
+                     label=f'True Dissociation Time ({int(true_end_frame)})')
+    ax_traj.axvline(predicted_separation_frame, color='crimson', linestyle=':', linewidth=1.5)
+    ax_traj.scatter([predicted_separation_frame], [pred_y], color='crimson', marker='X', s=120,
+                     zorder=5, label=f'Predicted Dissociation Time ({int(predicted_separation_frame)})')
+    ax_traj.set_xlabel('Simulated Time')
+    ax_traj.set_ylabel('Total H-bond count')
+    ax_traj.set_title(f'{name} — Run {run_id}: Simulation Time')
+    ax_traj.legend(loc='upper right', fontsize=9)
+
+    plt.savefig(f'{SavePlotAdress}/{name}_MLPredictionSchematic.png', dpi=300, bbox_inches='tight')
+    plt.close()
+            
 if __name__ == "__main__":
     #savingPlotPath = r'C:\Users\tavara\OneDrive - Chalmers\PostDoc\UnbindingPlots\18Feb2026'
     savingPlotPath = r'C:\Users\tavara\Desktop\UnbindingPlots\AfterSummer'
